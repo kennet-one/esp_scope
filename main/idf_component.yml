@@ -2,4 +2,8 @@
 dependencies:
   espressif/usb:
     version: "^1.0.0"
-  idf: ">=5.0"
+  keemash_mesh_core:
+    git: https://github.com/kennet-one/keemash_core.git
+    path: .
+    version: v0.10.0-rc.16
+  idf: ">=6.0.1,<6.1"

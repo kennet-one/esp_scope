@@ -55,9 +55,25 @@ V/div index → range: 0:20m, 1:50m, 2:100m, 3:200m, 4:500m, 5:1V, 6:2V, 7:5V.
 ```
 python tools/fetch_fw.py     # generate main/fx2_fw.h from the OpenHantek hex
 idf.py set-target esp32s3
+idf.py menuconfig            # esp_scope Configuration: set mesh credentials
 idf.py build
 idf.py -p COMxx flash
 ```
+
+## Mesh node (stage 2)
+
+The node joins an ESP-MESH network (keemash mesh core, `kennet-one/keemash_core`)
+as a child, so the console cable is optional:
+
+- Boot log, telemetry and one-line command replies flow over the mesh
+  (V2 reliable control + log stream) — no USB cable needed after flashing.
+- OTA rollback protection: the running image is confirmed ~45 s after boot
+  (`OTA: self-confirm running image err=0` in the boot log).
+- Mesh credentials live in the gitignored project `sdkconfig`
+  (`idf.py menuconfig → "esp_scope Configuration"`), never in this repo.
+- Commands (V2 text, one line each; replies are a single line):
+  `scope.status`, `scope.scan`, `scope.cfg <sIdx> <gIdx> <ch>`,
+  `scope.cap <ms>` (1..10000).
 
 ## License
 
