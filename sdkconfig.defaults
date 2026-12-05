@@ -28,6 +28,9 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # OTA rollback protection (same as the rest of the fleet)
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
+# Crash evidence lands in the coredump flash partition (readable later)
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
 # Log level
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 

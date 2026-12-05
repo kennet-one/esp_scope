@@ -11,6 +11,95 @@
 static const char *TAG = "scope_proto";
 
 #define CAP_MS_MAX 10000
+#define WF_POINTS_MAX 1024          // min/max pairs, 2 bytes per point
+#define WF_CHUNK_BYTES 24           // -> 32 base64 chars: fits the 64-byte
+                                    // node0 command-detail window AND the
+                                    // ~100-char mesh log packet cap
+
+/* ---------------- waveform view (scope.wf sub-protocol) ----------------
+ * scope.wf <points>   build a min/max-decimated view of the last capture,
+ *                     reply with geometry + CRC32
+ * scope.wf <p> <i>    fetch base64 chunk i (idempotent via the V2 command
+ *                     dedupe cache, so retries are free)
+ * View bytes: [min0 max0 min1 max1 ...] over channel 1.
+ */
+
+static uint8_t s_view[WF_POINTS_MAX * 2];
+static size_t s_view_len;
+static size_t s_view_points;
+static uint32_t s_view_crc;
+static uint32_t s_view_rate_hz;
+
+static uint32_t crc32_ieee(const uint8_t *data, size_t len)
+{
+	uint32_t c = 0xFFFFFFFFu;
+	for (size_t i = 0; i < len; i++) {
+		c ^= data[i];
+		for (int k = 0; k < 8; k++)
+			c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+	}
+	return ~c;
+}
+
+static size_t b64_encode(const uint8_t *src, size_t n, char *dst)
+{
+	static const char tab[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	size_t o = 0;
+	size_t i = 0;
+	for (; i + 3 <= n; i += 3) {
+		uint32_t v = ((uint32_t)src[i] << 16) |
+			     ((uint32_t)src[i + 1] << 8) | src[i + 2];
+		dst[o++] = tab[(v >> 18) & 63];
+		dst[o++] = tab[(v >> 12) & 63];
+		dst[o++] = tab[(v >> 6) & 63];
+		dst[o++] = tab[v & 63];
+	}
+	size_t rem = n - i;
+	if (rem == 1) {
+		uint32_t v = (uint32_t)src[i] << 16;
+		dst[o++] = tab[(v >> 18) & 63];
+		dst[o++] = tab[(v >> 12) & 63];
+		dst[o++] = '=';
+		dst[o++] = '=';
+	} else if (rem == 2) {
+		uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8);
+		dst[o++] = tab[(v >> 18) & 63];
+		dst[o++] = tab[(v >> 12) & 63];
+		dst[o++] = tab[(v >> 6) & 63];
+		dst[o++] = '=';
+	}
+	return o;
+}
+
+static int wf_build(size_t points)
+{
+	const uint8_t *buf = hantek_last_capture();
+	size_t cap = hantek_last_capture_len();
+	if (!buf || cap < 2 || points == 0 || points > WF_POINTS_MAX) return -1;
+	size_t stride = hantek_channels() > 1 ? 2 : 1;
+	size_t off = (hantek_read_channel() == 2 && stride >= 2) ? 1 : 0;
+	size_t usable = (cap / stride) * stride;
+	for (size_t p = 0; p < points; p++) {
+		size_t a = (p * usable) / (points * stride) * stride + off;
+		size_t b = ((p + 1) * usable) / (points * stride) * stride + off;
+		if (b <= a) b = a + stride;
+		if (b > usable) b = usable - (usable % stride) + off;
+		uint8_t mn = 255, mx = 0;
+		for (size_t i = a; i < b; i += stride) {
+			uint8_t v = buf[i];
+			if (v < mn) mn = v;
+			if (v > mx) mx = v;
+		}
+		if (mn > mx) { mn = 0; mx = 0; }
+		s_view[p * 2] = mn;
+		s_view[p * 2 + 1] = mx;
+	}
+	s_view_points = points;
+	s_view_len = points * 2;
+	s_view_crc = crc32_ieee(s_view, s_view_len);
+	return 0;
+}
 
 static const char *state_name(void)
 {
@@ -27,26 +116,46 @@ static const char *state_name(void)
 
 static void fmt_stats(const hantek_stats_t *st, char *out, size_t out_len)
 {
+	// Frequency and amplitude first: the root's 64-byte command-detail
+	// window and log-line truncation would otherwise cut them off.
 	snprintf(out, out_len,
-		 "samples=%lu dur=%lums min=%u max=%u Vpp=%.1fmV mean=%+.1fmV f=%.0fHz",
+		 "f=%.0fHz Vpp=%.1fmV mean=%+.1fmV n=%lu dur=%lums min=%u max=%u",
+		 st->freq_hz, st->vpp_mv, st->mean_mv,
 		 (unsigned long)st->samples,
 		 (unsigned long)(st->duration_us / 1000),
-		 (unsigned)st->min_raw, (unsigned)st->max_raw,
-		 st->vpp_mv, st->mean_mv, st->freq_hz);
+		 (unsigned)st->min_raw, (unsigned)st->max_raw);
 }
 
 static void cmd_status(char *reply, size_t reply_len)
 {
-	snprintf(reply, reply_len, "state=%s rate=%luS/s vid_pid=%04X buf=%u",
+	snprintf(reply, reply_len,
+		 "state=%s rate=%luS/s ch=%u/%u vid_pid=%08X buf=%u",
 		 state_name(), (unsigned long)hantek_current_samplerate(),
+		 (unsigned)hantek_read_channel(), (unsigned)hantek_channels(),
 		 (unsigned)hantek_vid_pid(),
 		 (unsigned)hantek_last_capture_len());
+}
+
+/* scope.ch <1|2>: select which channel the stats/waveform inspect. */
+static void cmd_channel(int ch, char *reply, size_t reply_len, esp_err_t *err)
+{
+	if (hantek_set_read_channel((uint8_t)ch) == 0) {
+		snprintf(reply, reply_len, "ok read=ch%d stream_ch=%u rate=%luS/s",
+			 ch, (unsigned)hantek_channels(),
+			 (unsigned long)hantek_current_samplerate());
+	} else {
+		*err = ESP_ERR_INVALID_STATE;
+		snprintf(reply, reply_len, "ch select failed state=%s",
+			 state_name());
+	}
 }
 
 bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			  size_t result_size)
 {
 	if (!text) return false;
+	ESP_LOGI(TAG, "cmd rx: \"%s\" (result_size=%u)", text,
+		 (unsigned)result_size);
 	esp_err_t local_err = ESP_OK;
 	if (!err) err = &local_err;
 	char reply[192] = "";
@@ -81,6 +190,7 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			hantek_stats_t stats;
 			int rc = hantek_capture((uint32_t)ms, &stats, NULL, 0);
 			if (rc == 0) {
+				s_view_rate_hz = stats.eff_rate_hz;
 				fmt_stats(&stats, reply, sizeof(reply));
 			} else {
 				*err = ESP_ERR_INVALID_STATE;
@@ -92,6 +202,76 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			snprintf(reply, sizeof(reply), "usage: scope.cap <ms 1..%d>",
 				 CAP_MS_MAX);
 		}
+	} else if (strncmp(text, "scope.ch ", 9) == 0) {
+		int ch = 0;
+		if (sscanf(text + 9, "%d", &ch) == 1 && (ch == 1 || ch == 2)) {
+			cmd_channel(ch, reply, sizeof(reply), err);
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply), "usage: scope.ch <1|2>");
+		}
+	} else if (strncmp(text, "scope.cal ", 10) == 0) {
+		int code = -1;
+		if (sscanf(text + 10, "%d", &code) == 1 && code >= 0 && code <= 255) {
+			int rc = hantek_cal_output((uint8_t)code);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok cal code=%d", code);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "cal rc=%d state=%s",
+					 rc, state_name());
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.cal <0..255> (0=100Hz,1-100=kHz)");
+		}
+	} else if (strncmp(text, "scope.wf ", 8) == 0) {
+		int points = 0, chunk = -1;
+		int nfields = sscanf(text + 8, "%d %d", &points, &chunk);
+		if (nfields >= 1 && points > 0 && points <= WF_POINTS_MAX) {
+			if (nfields == 1) {
+				if (wf_build((size_t)points) == 0) {
+					size_t chunks = (s_view_len + WF_CHUNK_BYTES - 1) /
+							WF_CHUNK_BYTES;
+					snprintf(reply, sizeof(reply),
+						 "wf pts=%u bytes=%u chunks=%u ck=%08lx rate=%lu",
+						 (unsigned)s_view_points,
+						 (unsigned)s_view_len,
+						 (unsigned)chunks,
+						 (unsigned long)s_view_crc,
+						 (unsigned long)s_view_rate_hz);
+				} else {
+					*err = ESP_ERR_INVALID_STATE;
+					snprintf(reply, sizeof(reply),
+						 "no capture (run scope.cap first)");
+				}
+			} else if (chunk >= 0) {
+				if (!s_view_len || (size_t)points != s_view_points) {
+					*err = ESP_ERR_INVALID_STATE;
+					snprintf(reply, sizeof(reply),
+						 "stale view (rerun scope.wf %d)", points);
+				} else {
+					size_t off = (size_t)chunk * WF_CHUNK_BYTES;
+					if (off >= s_view_len) {
+						*err = ESP_ERR_INVALID_ARG;
+						snprintf(reply, sizeof(reply), "chunk %d out of range",
+							 chunk);
+					} else {
+						size_t n = s_view_len - off;
+						if (n > WF_CHUNK_BYTES) n = WF_CHUNK_BYTES;
+						size_t o = (size_t)snprintf(
+							reply, sizeof(reply), "wfi=%d|", chunk);
+						o += b64_encode(s_view + off, n, reply + o);
+						reply[o] = '\0';
+					}
+				}
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.wf <points 1..%d> [chunk]", WF_POINTS_MAX);
+		}
 	} else {
 		handled = false;
 	}
@@ -99,6 +279,8 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 	if (handled && result && result_size > 0) {
 		snprintf(result, result_size, "%s", reply);
 	}
+	ESP_LOGI(TAG, "cmd rx done: handled=%d reply=\"%s\"",
+		 handled ? 1 : 0, reply);
 	return handled;
 }
 

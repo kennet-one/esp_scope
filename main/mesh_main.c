@@ -627,8 +627,10 @@ static esp_err_t application_init(void)
 	}
 	if (usb_err == ESP_OK) {
 		hantek_init();
-		if (xTaskCreatePinnedToCore(hantek_task, "hantek", 6144, NULL, 3,
-					    NULL, 0) != pdPASS) {
+		if (xTaskCreatePinnedToCore(hantek_task, "hantek", 4096, NULL, 3,
+					    NULL, 0) != pdPASS ||
+		    xTaskCreatePinnedToCore(hantek_worker_task, "hantek_work",
+					    8192, NULL, 3, NULL, 0) != pdPASS) {
 			usb_err = ESP_ERR_NO_MEM;
 		}
 	}
