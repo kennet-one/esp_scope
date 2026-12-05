@@ -48,6 +48,7 @@ float hantek_mv_per_digit(void);     // calibrated scale for the current gain
 int hantek_vcal(float reference_mvpp, float *digits_out); // calibrate current gain vs known Vpp
 int hantek_rate_cal(float true_hz, uint32_t *lsq_out); // pin true S/s vs crystal cal freq
 int hantek_rate_cal_clear(void); // drop the stored rate, fall back to LSQ
+int hantek_rate_set(uint32_t sps); // set/clear the stored true rate directly (0 = clear)
 int hantek_test_output(uint32_t hz); // crystal test square on GPIO 4 (0 = off)
 
 // Capture `ms` milliseconds into the PSRAM capture buffer, then compute stats.

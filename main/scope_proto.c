@@ -12,9 +12,10 @@ static const char *TAG = "scope_proto";
 
 #define CAP_MS_MAX 10000
 #define WF_POINTS_MAX 1024          // min/max pairs, 2 bytes per point
-#define WF_CHUNK_BYTES 24           // -> 32 base64 chars: fits the 64-byte
-                                    // node0 command-detail window AND the
-                                    // ~100-char mesh log packet cap
+#define WF_CHUNK_BYTES 54           // -> 72 base64 chars: fits the ~100-char
+                                    // mesh log line cap with the WFCHUNK
+                                    // prefix (the per-chunk command path is
+                                    // kept only for legacy diagnostics)
 
 /* ---------------- waveform view (scope.wf sub-protocol) ----------------
  * scope.wf <points>   build a min/max-decimated view of the last capture,
@@ -257,6 +258,20 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply), "usage: scope.test <Hz 0..200000>");
 		}
+	} else if (strncmp(text, "scope.sr ", 9) == 0) {
+		long sps = -1;
+		if (sscanf(text + 9, "%ld", &sps) == 1 && sps >= 0 && sps <= 60000000) {
+			int rc = hantek_rate_set((uint32_t)sps);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok sr=%ld", sps);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "sr rc=%d", rc);
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply), "usage: scope.sr <S/s 0..60000000>");
+		}
 	} else if (strncmp(text, "scope.rcal ", 11) == 0) {
 		int hz = 0;
 		if (sscanf(text + 11, "%d", &hz) == 1 && hz == 0) {
@@ -277,6 +292,36 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply),
 					 "usage: scope.rcal <true cal Hz 10..500000>");
+		}
+	} else if (strncmp(text, "scope.wfp ", 10) == 0) {
+		int points = 0;
+		if (sscanf(text + 10, "%d", &points) == 1 && points > 0 &&
+		    points <= WF_POINTS_MAX) {
+			if (wf_build((size_t)points) == 0) {
+				size_t chunks = (s_view_len + WF_CHUNK_BYTES - 1) /
+					 WF_CHUNK_BYTES;
+				char b64[128];
+				for (size_t c = 0; c < chunks; c++) {
+					size_t off = c * WF_CHUNK_BYTES;
+					size_t n = s_view_len - off;
+					if (n > WF_CHUNK_BYTES) n = WF_CHUNK_BYTES;
+					size_t o = b64_encode(s_view + off, n, b64);
+					b64[o] = '\0';
+					ESP_LOGI(TAG, "WFCHUNK wfi=%u|%s", (unsigned)c, b64);
+				}
+				snprintf(reply, sizeof(reply),
+						 "wf p=%u c=%u ck=%08lx r=%lu",
+						 (unsigned)s_view_points, (unsigned)chunks,
+						 (unsigned long)s_view_crc,
+						 (unsigned long)s_view_rate_hz);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "no capture (run scope.cap first)");
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+					 "usage: scope.wfp <points 1..%d>", WF_POINTS_MAX);
 		}
 	} else if (strncmp(text, "scope.wf ", 8) == 0) {
 		int points = 0, chunk = -1;
