@@ -119,21 +119,18 @@ static void fmt_stats(const hantek_stats_t *st, char *out, size_t out_len)
 	// Frequency and amplitude first: the root's 64-byte command-detail
 	// window and log-line truncation would otherwise cut them off.
 	snprintf(out, out_len,
-		 "f=%.0fHz Vpp=%.1fmV mean=%+.1fmV n=%lu dur=%lums min=%u max=%u",
+		 "f=%.1f v=%.1f m=%+.1f e=%lu r=%lu",
 		 st->freq_hz, st->vpp_mv, st->mean_mv,
-		 (unsigned long)st->samples,
-		 (unsigned long)(st->duration_us / 1000),
-		 (unsigned)st->min_raw, (unsigned)st->max_raw);
+		 (unsigned long)st->edge_count,
+		 (unsigned long)st->eff_rate_hz);
 }
 
 static void cmd_status(char *reply, size_t reply_len)
 {
-	snprintf(reply, reply_len,
-		 "state=%s rate=%luS/s ch=%u/%u vid_pid=%08X buf=%u",
+	snprintf(reply, reply_len, "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f",
 		 state_name(), (unsigned long)hantek_current_samplerate(),
 		 (unsigned)hantek_read_channel(), (unsigned)hantek_channels(),
-		 (unsigned)hantek_vid_pid(),
-		 (unsigned)hantek_last_capture_len());
+		 (int)hantek_gain_idx(), hantek_mv_per_digit());
 }
 
 /* scope.ch <1|2>: select which channel the stats/waveform inspect. */
@@ -226,6 +223,61 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.cal <0..255> (0=100Hz,1-100=kHz)");
 		}
+	} else if (strncmp(text, "scope.vcal ", 10) == 0) {
+		int mv = 0;
+		if (sscanf(text + 10, "%d", &mv) == 1 && mv > 0 && mv <= 10000) {
+			float vdig = 0.0f;
+			int rc = hantek_vcal((float)mv, &vdig);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply),
+					 "ok gain=%d mV/digit=%.2f dig=%.1f",
+					 (int)hantek_gain_idx(),
+					 hantek_mv_per_digit(), vdig);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "vcal rc=%d state=%s",
+					 rc, state_name());
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.vcal <real mVpp 1..10000>");
+		}
+	} else if (strncmp(text, "scope.test ", 11) == 0) {
+		int hz = -1;
+		if (sscanf(text + 11, "%d", &hz) == 1 && hz >= 0 && hz <= 200000) {
+			int rc = hantek_test_output((uint32_t)hz);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok test=%d", hz);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "test rc=%d", rc);
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply), "usage: scope.test <Hz 0..200000>");
+		}
+	} else if (strncmp(text, "scope.rcal ", 11) == 0) {
+		int hz = 0;
+		if (sscanf(text + 11, "%d", &hz) == 1 && hz == 0) {
+			(void)hantek_rate_cal_clear();
+			snprintf(reply, sizeof(reply), "ok cleared");
+		} else if (sscanf(text + 11, "%d", &hz) == 1 && hz >= 10 && hz <= 500000) {
+			uint32_t lsq = 0;
+			int rc = hantek_rate_cal((float)hz, &lsq);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok lsq=%lu stored",
+					 (unsigned long)lsq);
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply), "rcal rc=%d state=%s",
+					 rc, state_name());
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+					 "usage: scope.rcal <true cal Hz 10..500000>");
+		}
 	} else if (strncmp(text, "scope.wf ", 8) == 0) {
 		int points = 0, chunk = -1;
 		int nfields = sscanf(text + 8, "%d %d", &points, &chunk);
@@ -235,9 +287,8 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 					size_t chunks = (s_view_len + WF_CHUNK_BYTES - 1) /
 							WF_CHUNK_BYTES;
 					snprintf(reply, sizeof(reply),
-						 "wf pts=%u bytes=%u chunks=%u ck=%08lx rate=%lu",
+						 "wf p=%u c=%u ck=%08lx r=%lu",
 						 (unsigned)s_view_points,
-						 (unsigned)s_view_len,
 						 (unsigned)chunks,
 						 (unsigned long)s_view_crc,
 						 (unsigned long)s_view_rate_hz);

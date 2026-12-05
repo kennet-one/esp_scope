@@ -9,11 +9,15 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "driver/ledc.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "usb/usb_host.h"
 
 static const char *TAG = "hantek";
 
 #define BULK_CHUNK 512
+#define READ_TS_MAX (CAPTURE_MAX / BULK_CHUNK)  /* per-read log capacity */
 #define CAPTURE_MAX (512 * 1024)  // 512 KB PSRAM buffer for one capture
 
 /* OpenHantek fixedSampleRates table (modelDSO6022.cpp): rate, id, index */
@@ -50,6 +54,7 @@ typedef struct {
     uint8_t sample_idx, gain_idx, channels;
     uint8_t read_ch;    // channel the stats/wf inspect (1|2, needs channels>=2 for 2)
     uint32_t samplerate;
+    float mv_per_digit; // calibrated mV/digit for the current gain
     uint8_t *cap_buf;
     size_t cap_len;
     volatile hantek_state_t state;
@@ -62,6 +67,168 @@ static hantek_ctx_t s_ctx = {
     .channels = 1,     // single probe
     .read_ch = 1,      // stats inspect channel 1 by default
 };
+/* Per-read delivery log for the least-squares rate fit (PSRAM,
+ * allocated in hantek_init; NULL-checked use is unnecessary because
+ * captures only run after init). */
+static int64_t *s_read_ts;
+static size_t *s_read_cum;
+
+/* Calibrated mV/digit: defaults from the table, refined by scope.vcal
+ * (persisted in NVS per gain index). */
+static float s_mv_digit[8];
+/* Crystal-true S/s per sample_idx, calibrated once against the scope's
+ * crystal-derived cal output (scope.rcal). 0 = not calibrated (LSQ used). */
+static uint32_t s_rate_cal[20];
+
+static void cal_load(void)
+{
+    for (int g = 0; g < 8; g++) s_mv_digit[g] = k_mv_per_digit[g];
+    nvs_handle_t h;
+    if (nvs_open("hantek", NVS_READONLY, &h) != ESP_OK) return;
+    for (int g = 0; g < 8; g++) {
+        char key[8];
+        snprintf(key, sizeof(key), "mvd%d", g);
+        uint32_t mvx16 = 0;
+        if (nvs_get_u32(h, key, &mvx16) == ESP_OK && mvx16) {
+            s_mv_digit[g] = (float)(mvx16) / 16.0f;
+        }
+    }
+    for (int i = 0; i < 20; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "sr%d", i);
+        uint32_t sr = 0;
+        if (nvs_get_u32(h, key, &sr) == ESP_OK && sr) {
+            s_rate_cal[i] = sr;
+        }
+    }
+    nvs_close(h);
+}
+
+static void cal_store(uint8_t gain_idx, float mv_per_digit)
+{
+    nvs_handle_t h;
+    if (nvs_open("hantek", NVS_READWRITE, &h) != ESP_OK) return;
+    char key[8];
+    snprintf(key, sizeof(key), "mvd%d", gain_idx);
+    uint32_t mvx16 = (uint32_t)(mv_per_digit * 16.0f + 0.5f);
+    if (mvx16) (void)nvs_set_u32(h, key, mvx16);
+    (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+float hantek_mv_per_digit(void)
+{
+    return s_mv_digit[s_ctx.gain_idx < 8 ? s_ctx.gain_idx : 0];
+}
+
+/* scope.vcal helper: measure the current input's Vpp in raw digits and
+ * store a corrected mV/digit for the active gain so later reports match
+ * the reference amplitude (e.g. the 2.00 Vp-p cal output). */
+int hantek_vcal(float reference_mvpp, float *digits_out)
+{
+    if (reference_mvpp <= 0.0f) return -1;
+    if (s_ctx.state != HANTEK_STATE_READY || !s_ctx.dev) return -2;
+    hantek_stats_t st;
+    /* Long window: settle-skip + percentiles need data, and the reference
+     * amplitude must be measured on the clean steady signal. */
+    int rc = hantek_capture(2000, &st, NULL, 0);
+    if (rc != 0) return rc - 10;
+    if (st.max_raw <= st.min_raw) return -3;
+    float raw_vpp = (float)(st.max_raw - st.min_raw);
+    float mvd = reference_mvpp / raw_vpp;
+    if (mvd <= 0.0f || mvd > 1000.0f) return -4;
+    cal_store(s_ctx.gain_idx, mvd);
+    s_mv_digit[s_ctx.gain_idx] = mvd;
+    s_ctx.mv_per_digit = mvd;
+    if (digits_out) *digits_out = raw_vpp;
+    return 0;
+}
+
+int hantek_rate_cal(float true_hz, uint32_t *lsq_out)
+{
+    if (true_hz < 10.0f || true_hz > 500000.0f) return -1;
+    if (s_ctx.state != HANTEK_STATE_READY || !s_ctx.dev) return -2;
+    hantek_stats_t st;
+    int rc = hantek_capture(1000, &st, NULL, 0);
+    if (rc != 0) return rc - 10;
+    if (st.freq_hz <= 0.0f || st.edge_count < 8) return -3;
+    /* Pure counting: samples-per-cycle comes from the edge span, so the
+     * true stream rate = lsq_rate * true_f / measured_f. With the cal
+     * output being crystal-derived, this pins the rate to crystal
+     * accuracy and every later capture inherits it from NVS. */
+    double r_true = (double)st.eff_rate_hz * (double)true_hz
+                    / (double)st.freq_hz;
+    if (r_true < 1000.0 || r_true > 60000000.0) return -4;
+    uint8_t idx = s_ctx.sample_idx < 20 ? s_ctx.sample_idx : 0;
+    s_rate_cal[idx] = (uint32_t)(r_true + 0.5);
+    nvs_handle_t h;
+    if (nvs_open("hantek", NVS_READWRITE, &h) == ESP_OK) {
+        char key[8];
+        snprintf(key, sizeof(key), "sr%d", idx);
+        (void)nvs_set_u32(h, key, s_rate_cal[idx]);
+        (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    if (lsq_out) *lsq_out = (uint32_t)st.eff_rate_hz;
+    return 0;
+}
+
+int hantek_rate_cal_clear(void)
+{
+    uint8_t idx = s_ctx.sample_idx < 20 ? s_ctx.sample_idx : 0;
+    s_rate_cal[idx] = 0;
+    nvs_handle_t h;
+    if (nvs_open("hantek", NVS_READWRITE, &h) == ESP_OK) {
+        char key[8];
+        snprintf(key, sizeof(key), "sr%d", idx);
+        (void)nvs_erase_key(h, key);
+        (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    return 0;
+}
+
+/* Crystal-derived test output on GPIO 4 (scope.test): a precise reference
+ * for rate calibration (scope.rcal) - the APB/xtal-clocked LEDC square wave
+ * is orders of magnitude more stable than the scope's RC cal output. */
+#define TEST_OUT_GPIO 4
+static bool s_test_out_init;
+
+int hantek_test_output(uint32_t hz)
+{
+    if (hz == 0) {
+        if (s_test_out_init) {
+            ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+        }
+        return 0;
+    }
+    if (hz < 10 || hz > 200000) return -1;
+    if (!s_test_out_init) {
+        ledc_timer_config_t timer = {
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .timer_num = LEDC_TIMER_0,
+            .duty_resolution = LEDC_TIMER_10_BIT,
+            .freq_hz = hz,
+            .clk_cfg = LEDC_AUTO_CLK,
+        };
+        int rc = ledc_timer_config(&timer);
+        if (rc != 0) return rc - 10;
+        ledc_channel_config_t channel = {
+            .gpio_num = TEST_OUT_GPIO,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = LEDC_CHANNEL_0,
+            .intr_type = LEDC_INTR_DISABLE,
+            .timer_sel = LEDC_TIMER_0,
+            .duty = 512,  /* 50 % */
+            .hpoint = 0,
+        };
+        rc = ledc_channel_config(&channel);
+        if (rc != 0) return rc - 20;
+        s_test_out_init = true;
+        return 0;
+    }
+    return ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, hz);
+}
 
 hantek_state_t hantek_state(void) { return s_ctx.state; }
 uint32_t hantek_vid_pid(void) { return s_ctx.last_vid_pid; }
@@ -71,6 +238,7 @@ static volatile bool s_new_dev_pending;
 static volatile bool s_dev_gone_pending;
 static volatile usb_device_handle_t s_dev_gone_hdl;
 uint32_t hantek_current_samplerate(void) { return s_ctx.samplerate; }
+uint8_t hantek_gain_idx(void) { return s_ctx.gain_idx; }
 uint8_t hantek_channels(void) { return s_ctx.channels; }
 uint8_t hantek_read_channel(void) { return s_ctx.read_ch; }
 
@@ -257,6 +425,12 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
     const int64_t t0 = esp_timer_get_time();
     const int64_t budget_us = (int64_t)ms * 1000;
     int64_t now_us = 0;
+    /* Per-read (timestamp, cumulative bytes) log: read delivery is bursty
+     * (USB host scheduling under WiFi/mesh load), so any two-point rate
+     * measurement jitters by whole percent. A least-squares slope over all
+     * reads averages the delivery phase noise out and recovers the
+     * crystal-locked stream rate. */
+    uint32_t reads = 0;
     do {
         size_t got = 0;
         esp_err_t e = bulk_read(s_ctx.dev, s_ctx.bulk_ep,
@@ -264,6 +438,11 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
                                 pdMS_TO_TICKS(150));
         if (e == ESP_OK && got > 0) {
             total += got;
+            if (reads < READ_TS_MAX) {
+                s_read_ts[reads] = esp_timer_get_time() - t0;
+                s_read_cum[reads] = total;
+                reads++;
+            }
             if (total + BULK_CHUNK > CAPTURE_MAX) break;
         } else if (e == ESP_ERR_TIMEOUT) {
             // keep trying within the budget
@@ -283,46 +462,122 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
     if (stats && total) {
         const size_t stride = s_ctx.channels;
         const size_t off = (s_ctx.read_ch == 2 && stride >= 2) ? 1 : 0;
-        uint8_t mn = 255, mx = 0;
+        /* Stale-FIFO guard: the first bytes after STARTSAMPLING can carry
+         * leftovers from the previous capture (possibly a different signal
+         * or USB pipeline filler) and would inflate min/max. Statistics use
+         * the settled stream; the raw buffer (waveform view) stays intact. */
+        const size_t skip = (total > 16384) ? 4096 : 0;
+        uint32_t hist[256] = {0};
         uint64_t acc = 0;
         size_t n = 0;
-        for (size_t i = off; i < total; i += stride) {
+        for (size_t i = off + skip; i < total; i += stride) {
             uint8_t v = s_ctx.cap_buf[i];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
+            hist[v]++;
             acc += v;
             n++;
+        }
+        /* Mode-based extremes: the dominant level of each half of the
+         * histogram. For square waves these are the plateaus, for sines the
+         * slow-moving peaks - both immune to ringing tails and independent
+         * of window length (the old percentile trim depth scaled with n
+         * and made Vpp wobble between capture lengths). */
+        uint8_t mn = 0, mx = 0;
+        const int mid = n ? (int)(acc / n) : 128;
+        uint32_t best_lo = 0, best_hi = 0;
+        for (int v = 0; v <= mid && v < 256; v++) {
+            if (hist[v] > best_lo) { best_lo = hist[v]; mn = (uint8_t)v; }
+        }
+        for (int v = 255; v > mid && v >= 0; v--) {
+            if (hist[v] > best_hi) { best_hi = hist[v]; mx = (uint8_t)v; }
+        }
+        if (best_lo == 0 && best_hi == 0) {
+            mn = mx = (uint8_t)(mid & 0xFF);  /* flat signal: Vpp = 0 */
+        } else if (best_hi == 0) {
+            mx = mn;
         }
         stats->samples = (uint32_t)n;
         stats->min_raw = mn;
         stats->max_raw = mx;
         stats->mean_raw = (float)acc / (float)n;
-        const float mvd = k_mv_per_digit[s_ctx.gain_idx];
+        const float mvd = s_mv_digit[s_ctx.gain_idx < 8 ? s_ctx.gain_idx : 0];
         stats->vpp_mv = (float)(mx - mn) * mvd;
         stats->mean_mv = (stats->mean_raw - 128.0f) * mvd;
         stats->duration_us = (uint64_t)(now_us > 0 ? now_us : 1);
-        // Hysteresis frequency counter (Schmitt-style): naive mean-crossing
-        // counting fires on noise and reads kHz on a 1 kHz test point.
-        // Count only full low->high swings through a 25%-of-Vpp window.
+        /* eff rate: least-squares slope of cumulative bytes vs arrival
+         * time over all recorded reads; falls back to the coarse
+         * total/duration estimate for very short captures. */
+        if (reads >= 16) {
+            double st = 0.0, sn = 0.0;
+            for (uint32_t i = 0; i < reads; i++) {
+                st += (double)s_read_ts[i];
+                sn += (double)s_read_cum[i];
+            }
+            double mt = st / reads, mn_ = sn / reads;
+            double s_tt = 0.0, s_tn = 0.0;
+            for (uint32_t i = 0; i < reads; i++) {
+                double dt = (double)s_read_ts[i] - mt;
+                double dn = (double)s_read_cum[i] - mn_;
+                s_tt += dt * dt;
+                s_tn += dt * dn;
+            }
+            if (s_tt > 1.0) {
+                stats->eff_rate_hz =
+                    (uint32_t)((s_tn / s_tt) * 1e6 / (double)stride);
+            } else {
+                stats->eff_rate_hz =
+                    (uint32_t)(((float)(total / stride) * 1e6f) /
+                               (float)stats->duration_us);
+            }
+        } else {
+            stats->eff_rate_hz =
+                (uint32_t)(((float)(total / stride) * 1e6f) /
+                           (float)stats->duration_us);
+        }
+        /* Crystal-true rate (scope.rcal) wins over the LSQ estimate;
+         * the edge/frequency block below reads stats->eff_rate_hz. */
+        if (s_rate_cal[s_ctx.sample_idx]) {
+            stats->eff_rate_hz = s_rate_cal[s_ctx.sample_idx];
+        }
+        // Hysteresis cycle counter with sub-sample edge interpolation:
+        // frequency = (edges-1) / (t_last - t_first), where edge positions
+        // are linearly interpolated in sample units. This removes both the
+        // capture-window bias and the +-1-cycle quantization, and pairs
+        // with the measured effective rate for precision.
         float hyst = (float)(mx - mn) * 0.25f;
         if (hyst < 2.0f) hyst = 2.0f;
         const float hi = stats->mean_raw + hyst;
         const float lo = stats->mean_raw - hyst;
-        uint32_t rising = 0;
+        uint32_t edges = 0;
+        double first_edge = 0.0, last_edge = 0.0;
         int state = 0;  // 0 unknown, 1 high, -1 low
-        for (size_t i = off; i < total; i += stride) {
-            uint8_t v = s_ctx.cap_buf[i];
+        float prev = 0.0f;
+        for (size_t idx = 0; idx < stats->samples; idx++) {
+            size_t i = off + skip + idx * stride;
+            if (i >= total) break;
+            float v = s_ctx.cap_buf[i];
             if (state != 1 && v > hi) {
-                if (state == -1) rising++;
+                if (state == -1 && v > prev) {
+                    // rising edge between idx-1 and idx
+                    double x = (double)(idx - 1) +
+                              (hi - (double)prev) / ((double)v - (double)prev);
+                    if (edges == 0) first_edge = x;
+                    last_edge = x;
+                    edges++;
+                }
                 state = 1;
             } else if (state != -1 && v < lo) {
                 state = -1;
             }
+            prev = v;
         }
-        stats->freq_hz = (float)rising * 1e6f / (float)stats->duration_us;
-        stats->eff_rate_hz =
-            (uint32_t)((float)stats->samples * 1e6f /
-                       (float)stats->duration_us);
+        if (edges >= 2 && last_edge > first_edge) {
+            stats->freq_hz = (float)((double)(edges - 1) *
+                                     (double)stats->eff_rate_hz /
+                                     (last_edge - first_edge));
+        } else {
+            stats->freq_hz = 0.0f;
+        }
+        stats->edge_count = edges;
     }
     return 0;
 }
@@ -439,9 +694,16 @@ void hantek_init(void)
 {
     s_ctx.done = xSemaphoreCreateBinary();
     s_ctx.cap_buf = (uint8_t *)heap_caps_malloc(CAPTURE_MAX, MALLOC_CAP_SPIRAM);
+    s_read_ts = (int64_t *)heap_caps_malloc(READ_TS_MAX * sizeof(int64_t),
+                                            MALLOC_CAP_SPIRAM);
+    s_read_cum = (size_t *)heap_caps_malloc(READ_TS_MAX * sizeof(size_t),
+                                            MALLOC_CAP_SPIRAM);
     s_ctx.samplerate = k_rates[s_ctx.sample_idx].rate;
-    ESP_LOGI(TAG, "capture buffer: %s",
-             s_ctx.cap_buf ? "512K PSRAM ok" : "ALLOC FAILED");
+    cal_load();
+    s_ctx.mv_per_digit = hantek_mv_per_digit();
+    ESP_LOGI(TAG, "capture buffer: %s, cal mV/digit=%.2f",
+             s_ctx.cap_buf ? "512K PSRAM ok" : "ALLOC FAILED",
+             s_ctx.mv_per_digit);
 }
 
 /* ---------------- driver task ---------------- */

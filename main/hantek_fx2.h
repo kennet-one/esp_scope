@@ -18,11 +18,12 @@ typedef struct {
     uint32_t samples;       // captured samples (per channel)
     uint8_t  min_raw, max_raw;
     float    mean_raw;
-    float    vpp_mv;        // using the current mV/digit scale
-    float    freq_hz;       // hysteresis cycle count over wall time
+    float    vpp_mv;        // calibrated mV/digit applied
+    float    freq_hz;       // interpolated hysteresis cycle count
     float    mean_mv;
     uint64_t duration_us;
     uint32_t eff_rate_hz;   // actual measured stream rate (samples/time)
+    uint32_t edge_count;    // rising edges counted for freq
 } hantek_stats_t;
 
 // One-shot init (call once from app_main before the hantek task starts).
@@ -39,9 +40,15 @@ uint32_t hantek_vid_pid(void);    // e.g. 0x04b56022
 int hantek_cfg_table(uint8_t sample_idx, uint8_t gain_idx, uint8_t channels);
 int hantek_cal_output(uint8_t code);   // 0xE6: 0=100Hz, 1..100=N kHz, 103=32Hz, 104..200=(n-100)*10Hz, 201..255=(n-100)*100Hz
 uint32_t hantek_current_samplerate(void);
+uint8_t hantek_gain_idx(void);
 uint8_t hantek_channels(void);
 uint8_t hantek_read_channel(void);   // which channel the stats inspect (1|2)
 int hantek_set_read_channel(uint8_t ch);
+float hantek_mv_per_digit(void);     // calibrated scale for the current gain
+int hantek_vcal(float reference_mvpp, float *digits_out); // calibrate current gain vs known Vpp
+int hantek_rate_cal(float true_hz, uint32_t *lsq_out); // pin true S/s vs crystal cal freq
+int hantek_rate_cal_clear(void); // drop the stored rate, fall back to LSQ
+int hantek_test_output(uint32_t hz); // crystal test square on GPIO 4 (0 = off)
 
 // Capture `ms` milliseconds into the PSRAM capture buffer, then compute stats.
 // Returns 0 on success with `stats` and up to `out_len` raw samples copied to
