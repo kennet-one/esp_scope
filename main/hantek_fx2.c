@@ -314,6 +314,21 @@ int hantek_set_read_channel(uint8_t ch)
     return 0;
 }
 const uint8_t *hantek_last_capture(void) { return s_ctx.cap_buf; }
+
+size_t hantek_dup_scan(uint32_t *adj, uint32_t *d2, uint32_t *d3, uint32_t *blocks)
+{
+    *adj = *d2 = *d3 = *blocks = 0;
+    if (!s_ctx.cap_buf || s_ctx.cap_len < 512) return 0;
+    const size_t n = s_ctx.cap_len / 512;
+    const uint8_t *b = s_ctx.cap_buf;
+    for (size_t i = 1; i < n; i++) {
+        if (memcmp(b + (i - 1) * 512, b + i * 512, 512) == 0) (*adj)++;
+        if (i >= 2 && memcmp(b + (i - 2) * 512, b + i * 512, 512) == 0) (*d2)++;
+        if (i >= 3 && memcmp(b + (i - 3) * 512, b + i * 512, 512) == 0) (*d3)++;
+    }
+    *blocks = (uint32_t)n;
+    return s_ctx.cap_len;
+}
 size_t hantek_last_capture_len(void) { return s_ctx.cap_len; }
 
 /* ---------------- low-level transfers (v6 API) ---------------- */

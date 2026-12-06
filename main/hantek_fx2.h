@@ -59,6 +59,10 @@ int hantek_test_output(uint32_t hz); // crystal test square on GPIO 4 (0 = off)
 // Returns 0 on success with `stats` and up to `out_len` raw samples copied to
 // `out` (may be NULL to skip the copy; buffer holds the last capture anyway).
 int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out, size_t out_len);
+/* Duplicate-diagnostic over the last capture: counts byte-identical
+ * adjacent 512B blocks (and at small distances) - the FX2 stale
+ * re-serve signature. Returns the analyzed length. */
+size_t hantek_dup_scan(uint32_t *adj, uint32_t *d2, uint32_t *d3, uint32_t *blocks);
 
 // The capture buffer lives in PSRAM and holds the LAST capture (raw samples,
 // channel-interleaved when channels==2).

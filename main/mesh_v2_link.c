@@ -54,6 +54,12 @@ static esp_err_t raw_mesh_send(void *user, const uint8_t destination_mac[6],
 	return esp_mesh_send(&destination, &data, MESH_DATA_P2P, NULL, 0);
 }
 
+esp_err_t mesh_v2_link_raw_send(const uint8_t dst[6], const void *packet,
+				size_t packet_length)
+{
+	return raw_mesh_send(NULL, dst, packet, packet_length);
+}
+
 esp_err_t mesh_v2_link_init(const char *tag, bool relay_eligible)
 {
 	if (!s_tx_broker) {

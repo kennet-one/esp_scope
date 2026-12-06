@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "scope_proto.h"
+#include "bulk_tx.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -280,6 +281,25 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.rd <512..16384, multiple of 512>");
 		}
+	} else if (strncmp(text, "scope.dup ", 10) == 0) {
+		int ms = 500;
+		if (sscanf(text + 10, "%d", &ms) != 1 || ms < 50 || ms > 10000) ms = 500;
+		hantek_stats_t st;
+		int rc = hantek_capture((uint32_t)ms, &st, NULL, 0);
+		if (rc == 0) {
+			uint32_t adj, d2, d3, blocks;
+			size_t len = hantek_dup_scan(&adj, &d2, &d3, &blocks);
+			snprintf(reply, sizeof(reply),
+				 "dup bl=%lu adj=%lu d2=%lu d3=%lu len=%lu e=%lu",
+				 (unsigned long)blocks, (unsigned long)adj,
+				 (unsigned long)d2, (unsigned long)d3,
+				 (unsigned long)len,
+				 (unsigned long)st.edge_count);
+		} else {
+			*err = ESP_ERR_INVALID_STATE;
+			snprintf(reply, sizeof(reply), "dup rc=%d state=%s", rc,
+				 state_name());
+		}
 	} else if (strncmp(text, "scope.ep ", 9) == 0) {
 		unsigned ep = 0;
 		if (sscanf(text + 9, "%x", &ep) == 1 && ep > 0 && ep <= 0xFF) {
@@ -361,6 +381,37 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply),
 					 "usage: scope.wfp <points 1..%d>", WF_POINTS_MAX);
+		}
+	} else if (strncmp(text, "scope.wfb ", 10) == 0) {
+		int points = 0;
+		if (sscanf(text + 10, "%d", &points) == 1 && points > 0 &&
+		    points <= WF_POINTS_MAX) {
+			if (wf_build((size_t)points) == 0) {
+				size_t pkts = 0;
+				int rc = km_bulk_send(KM_BULK_TYPE_WF, s_view,
+						      s_view_len, &pkts);
+				if (rc == 0) {
+					snprintf(reply, sizeof(reply),
+						 "ok wfb p=%u bytes=%u pkts=%u ck=%08lx r=%lu",
+						 (unsigned)s_view_points,
+						 (unsigned)s_view_len,
+						 (unsigned)pkts,
+						 (unsigned long)s_view_crc,
+						 (unsigned long)s_view_rate_hz);
+				} else {
+					*err = ESP_ERR_INVALID_STATE;
+					snprintf(reply, sizeof(reply),
+						 "wfb send rc=%d", rc);
+				}
+			} else {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply),
+					 "no capture (run scope.cap first)");
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.wfb <points 1..%d>", WF_POINTS_MAX);
 		}
 	} else if (strncmp(text, "scope.wf ", 8) == 0) {
 		int points = 0, chunk = -1;
