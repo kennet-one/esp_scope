@@ -12,10 +12,13 @@ static const char *TAG = "scope_proto";
 
 #define CAP_MS_MAX 10000
 #define WF_POINTS_MAX 1024          // min/max pairs, 2 bytes per point
-#define WF_CHUNK_BYTES 82           // -> 110 base64 chars; the widened V2
-                                    // tunnel log line (150) carries the full
-                                    // "I (upt) tag: WFCHUNK wfi=NN|" prefix
-                                    // (39) plus the payload in one frame
+/* Line budget of the V2 tunnel log line (150) as actually consumed:
+ * "[date time] " (22, prepended by capture_log_line) + "I (uptime) "
+ * (11-12) + "scope_proto: " (13) + "WFCHUNK wfi=NN|" (14) = ~61 chars,
+ * leaving 88 for base64 -> 66 bytes per chunk (b64 of 66B = 88 chars,
+ * multiple of 4). 82B/110 chars overflowed by exactly the timestamp
+ * prefix (2026-12-06 chase: chunks arrived cut to 89 chars). */
+#define WF_CHUNK_BYTES 66
 
 /* ---------------- waveform view (scope.wf sub-protocol) ----------------
  * scope.wf <points>   build a min/max-decimated view of the last capture,
