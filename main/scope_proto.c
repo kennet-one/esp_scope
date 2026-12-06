@@ -12,10 +12,10 @@ static const char *TAG = "scope_proto";
 
 #define CAP_MS_MAX 10000
 #define WF_POINTS_MAX 1024          // min/max pairs, 2 bytes per point
-#define WF_CHUNK_BYTES 54           // -> 72 base64 chars: fits the ~100-char
-                                    // mesh log line cap with the WFCHUNK
-                                    // prefix (the per-chunk command path is
-                                    // kept only for legacy diagnostics)
+#define WF_CHUNK_BYTES 82           // -> 110 base64 chars; the widened V2
+                                    // tunnel log line (150) carries the full
+                                    // "I (upt) tag: WFCHUNK wfi=NN|" prefix
+                                    // (39) plus the payload in one frame
 
 /* ---------------- waveform view (scope.wf sub-protocol) ----------------
  * scope.wf <points>   build a min/max-decimated view of the last capture,
@@ -300,7 +300,7 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			if (wf_build((size_t)points) == 0) {
 				size_t chunks = (s_view_len + WF_CHUNK_BYTES - 1) /
 					 WF_CHUNK_BYTES;
-				char b64[128];
+				char b64[160];
 				for (size_t c = 0; c < chunks; c++) {
 					size_t off = c * WF_CHUNK_BYTES;
 					size_t n = s_view_len - off;

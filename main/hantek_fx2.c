@@ -448,28 +448,19 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
      * reads averages the delivery phase noise out and recovers the
      * crystal-locked stream rate. */
     uint32_t reads = 0;
-    /* Production pacing: the FX2 auto-pointer RE-SENDS stale data when the
-     * host polls faster than the ADC produces (observed 4.26x byte
-     * duplication in a tight read loop - the PC measures the true crystal
-     * production at 199,585 B/s). Read only after a full packet's worth of
-     * production time has elapsed since the last read; reading late is
-     * safe (the endpoint FIFO buffers it), reading early returns stale
-     * duplicates. */
-    const uint32_t prod_rate =
-        (s_ctx.sample_idx < 20 && s_rate_cal[s_ctx.sample_idx])
-            ? s_rate_cal[s_ctx.sample_idx] : 199585U;
-    int64_t t_next_us = (int64_t)BULK_CHUNK * 1000000LL / (int64_t)prod_rate;
+    /* NOTE(v18): open-loop pacing to the FX2 production rate was tried and
+     * reverted - any average read-rate mismatch accumulates (early polls
+     * return stale duplicates, late polls overflow the endpoint FIFO and
+     * corrupt the stream). The tight loop with the per-capture LSQ rate
+     * estimate keeps f honest (the duplication factor cancels inside
+     * f = edges * rate / span because both sides scale together). */
     do {
-        while ((int64_t)(esp_timer_get_time() - t0) < t_next_us + 300) {
-            vTaskDelay(1);
-        }
         size_t got = 0;
         esp_err_t e = bulk_read(s_ctx.dev, s_ctx.bulk_ep,
                                 s_ctx.cap_buf + total, BULK_CHUNK, &got,
                                 pdMS_TO_TICKS(150));
         if (e == ESP_OK && got > 0) {
             total += got;
-            t_next_us += (int64_t)got * 1000000LL / (int64_t)prod_rate;
             if (reads < READ_TS_MAX) {
                 s_read_ts[reads] = esp_timer_get_time() - t0;
                 s_read_cum[reads] = total;
