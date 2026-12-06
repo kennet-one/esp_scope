@@ -57,9 +57,24 @@ typedef struct {
     float mv_per_digit; // calibrated mV/digit for the current gain
     uint8_t *cap_buf;
     size_t cap_len;
+    /* Bulk IN read size per transfer (runtime-tunable via scope.rd).
+     * The FX2 firmware re-serves stale FIFO content on fast polls on
+     * BOTH bulk IN endpoints (EP2 0x82 and EP6 0x86 - tested 2026-12-06:
+     * dup factor 4.26 at 512B reads, 5.59 at 16384B reads, endpoint-
+     * independent). The per-capture LSQ rate keeps f honest, but the
+     * duplicate pattern is only uniform enough to cancel cleanly at
+     * 512B single-packet reads: at 16384B transfers the whole re-served
+     * blocks bias f about -4.6% (970 -> 926 Hz measured). Default 512 =
+     * the validated honest mode; bigger sizes stay available for
+     * experiments via scope.rd. */
+    size_t rd_chunk;
     volatile hantek_state_t state;
     volatile uint32_t last_vid_pid;
 } hantek_ctx_t;
+
+/* Bulk IN endpoints the current device descriptor exposes (probe fills). */
+static uint8_t s_bulk_eps[4];
+static size_t s_bulk_ep_count;
 
 static hantek_ctx_t s_ctx = {
     .sample_idx = 9,   // default 100 kS/s
@@ -259,6 +274,33 @@ uint8_t hantek_gain_idx(void) { return s_ctx.gain_idx; }
 uint8_t hantek_channels(void) { return s_ctx.channels; }
 uint8_t hantek_read_channel(void) { return s_ctx.read_ch; }
 
+size_t hantek_rd_chunk(void) { return s_ctx.rd_chunk; }
+
+int hantek_set_rd_chunk(size_t bytes)
+{
+    /* One transfer must stay a multiple of the 512B endpoint MPS, fit the
+     * capture buffer granularity and complete within the 150ms read
+     * timeout at true production (199,585 B/s -> 16384B takes ~82ms). */
+    if (bytes < 512 || bytes > 16384 || (bytes % 512) != 0) return -1;
+    s_ctx.rd_chunk = bytes;
+    return 0;
+}
+
+uint8_t hantek_bulk_ep(void) { return s_ctx.bulk_ep; }
+
+int hantek_set_bulk_ep(uint8_t addr)
+{
+    /* Runtime A/B between the fw's bulk IN endpoints: only addresses the
+     * device descriptor actually exposes are accepted. */
+    for (size_t i = 0; i < s_bulk_ep_count; i++) {
+        if (s_bulk_eps[i] == addr) {
+            s_ctx.bulk_ep = addr;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 int hantek_set_read_channel(uint8_t ch)
 {
     if (ch < 1 || ch > 2) return -1;
@@ -325,11 +367,11 @@ static esp_err_t bulk_read(usb_device_handle_t dev, uint8_t ep,
                            TickType_t wait)
 {
     usb_transfer_t *xfer = NULL;
-    esp_err_t err = usb_host_transfer_alloc(BULK_CHUNK, 0, &xfer);
+    esp_err_t err = usb_host_transfer_alloc(len, 0, &xfer);
     if (err != ESP_OK) return err;
     xfer->device_handle = dev;
     xfer->bEndpointAddress = ep;
-    xfer->num_bytes = BULK_CHUNK;
+    xfer->num_bytes = len;
     xfer->callback = xfer_done_cb;
     drain();
     err = usb_host_transfer_submit(xfer);
@@ -448,16 +490,22 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
      * reads averages the delivery phase noise out and recovers the
      * crystal-locked stream rate. */
     uint32_t reads = 0;
+    const size_t chunk =
+        (s_ctx.rd_chunk >= 512 && s_ctx.rd_chunk <= 16384) ? s_ctx.rd_chunk : 512;
     /* NOTE(v18): open-loop pacing to the FX2 production rate was tried and
      * reverted - any average read-rate mismatch accumulates (early polls
      * return stale duplicates, late polls overflow the endpoint FIFO and
      * corrupt the stream). The tight loop with the per-capture LSQ rate
      * estimate keeps f honest (the duplication factor cancels inside
-     * f = edges * rate / span because both sides scale together). */
+     * f = edges * rate / span because both sides scale together).
+     * NOTE(v21): single-packet (512B) reads let the FX2 firmware re-serve
+     * stale FIFO content ~4.26x; multi-packet transfers (16384B, the
+     * libusb/OpenHantek host pattern) are expected to read at true
+     * production - runtime-tunable via `scope.rd` for live A/B. */
     do {
         size_t got = 0;
         esp_err_t e = bulk_read(s_ctx.dev, s_ctx.bulk_ep,
-                                s_ctx.cap_buf + total, BULK_CHUNK, &got,
+                                s_ctx.cap_buf + total, chunk, &got,
                                 pdMS_TO_TICKS(150));
         if (e == ESP_OK && got > 0) {
             total += got;
@@ -466,7 +514,7 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
                 s_read_cum[reads] = total;
                 reads++;
             }
-            if (total + BULK_CHUNK > CAPTURE_MAX) break;
+            if (total + chunk > CAPTURE_MAX) break;
         } else if (e == ESP_ERR_TIMEOUT) {
             // keep trying within the budget
         } else if (e != ESP_OK) {
@@ -611,19 +659,40 @@ static void find_bulk_in(usb_device_handle_t dev)
 {
     const usb_config_desc_t *cfg = NULL;
     s_ctx.bulk_ep = 0;
+    s_bulk_ep_count = 0;
     if (usb_host_get_active_config_descriptor(dev, &cfg) != ESP_OK) return;
+    /* Parse interface 0 ONCE. Do NOT wrap this in a while loop: the
+     * original "scan all interfaces" variant spun forever inside the
+     * usb_parse_interface_descriptor walk (2026-12-06: three boots
+     * with the worker silently dead inside this function, scope stuck
+     * at no_device with the endpoint list line never printed). */
     int offset = 0;
-    const usb_intf_desc_t *ifc = NULL;
-    while ((ifc = usb_parse_interface_descriptor(cfg, 0, 0, &offset)) != NULL) {
-        int ep_off = 0, idx = 0;
-        const usb_ep_desc_t *ep;
-        while ((ep = usb_parse_endpoint_descriptor_by_index(
-                    ifc, idx++, cfg->wTotalLength, &ep_off)) != NULL) {
-            if ((ep->bmAttributes & 0x03) == USB_BM_ATTRIBUTES_XFER_BULK &&
-                (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
+    const usb_intf_desc_t *ifc = usb_parse_interface_descriptor(cfg, 0, 0, &offset);
+    if (!ifc) return;
+    int ep_off = 0, idx = 0;
+    const usb_ep_desc_t *ep;
+    size_t seen = 0;
+    while ((ep = usb_parse_endpoint_descriptor_by_index(
+                ifc, idx++, cfg->wTotalLength, &ep_off)) != NULL) {
+        if ((ep->bmAttributes & 0x03) == USB_BM_ATTRIBUTES_XFER_BULK &&
+            (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
+            if (seen < sizeof(s_bulk_eps)) s_bulk_eps[seen++] = ep->bEndpointAddress;
+            /* The 6022BE firmware exposes two bulk IN endpoints and
+             * serves STALE FIFO content at max host speed on the
+             * first one (EP2) - the libusb reference hosts read EP6
+             * (0x86) and get the crystal-locked 199,585 B/s stream
+             * with no duplicates. Prefer 0x86 when present. */
+            if (ep->bEndpointAddress == 0x86 || s_ctx.bulk_ep == 0) {
                 s_ctx.bulk_ep = ep->bEndpointAddress;
-                return;
             }
+        }
+    }
+    s_bulk_ep_count = seen;
+    if (seen) {
+        ESP_LOGI(TAG, "bulk IN endpoints: %d (using 0x%02x)", (int)seen,
+                 s_ctx.bulk_ep);
+        for (size_t i = 0; i < seen; i++) {
+            ESP_LOGI(TAG, "  ep[%d] = 0x%02x", (int)i, s_bulk_eps[i]);
         }
     }
 }
@@ -642,6 +711,18 @@ static void probe_address(uint8_t addr, bool from_event)
     ESP_LOGI(TAG, "device %04x:%04x addr=%u (%s)", vid, pid, addr,
              from_event ? "event" : "poll");
     if (vid == VID_CYPRESS && pid == PID_6022) {
+        /* A bare Cypress on the bus means the previous Hantek device
+         * (RAM firmware) is definitionally gone: its handle may still be
+         * open from before the fw loss and would silently block every
+         * future 04b5:6022 probe (the `if (s_ctx.dev)` guard). Release
+         * it here unconditionally. Caught live 2026-12-06: stuck
+         * no_device + stale s_ctx.dev forever after one device cycle. */
+        if (s_ctx.dev) {
+            usb_host_interface_release(s_ctx.client, s_ctx.dev, 0);
+            usb_host_device_close(s_ctx.client, s_ctx.dev);
+            s_ctx.dev = NULL;
+            ESP_LOGW(TAG, "cypress appeared: released stale hantek handle");
+        }
         s_ctx.state = HANTEK_STATE_BOOTLOADING;
         esp_err_t err = fx2_upload_fw(dev);
         // Release the pre-firmware handle so the re-enumerated 04b5:6022
@@ -656,8 +737,19 @@ static void probe_address(uint8_t addr, bool from_event)
         }
     } else if (vid == VID_HANTEK && pid == PID_6022) {
         if (s_ctx.dev) {
-            usb_host_device_close(s_ctx.client, dev);
-            return;
+            /* Stale-handle deadlock guard: state says no device yet the
+             * handle is alive - a previous cycle leaked it. Self-heal
+             * instead of silently dropping every re-probe. */
+            if (s_ctx.state != HANTEK_STATE_READY) {
+                usb_host_interface_release(s_ctx.client, s_ctx.dev, 0);
+                usb_host_device_close(s_ctx.client, s_ctx.dev);
+                s_ctx.dev = NULL;
+                ESP_LOGW(TAG, "dropped stale hantek handle (state=%d)",
+                         (int)s_ctx.state);
+            } else {
+                usb_host_device_close(s_ctx.client, dev);
+                return;
+            }
         }
         find_bulk_in(dev);
         if (!s_ctx.bulk_ep) {
@@ -716,6 +808,7 @@ static void client_event_cb(const usb_host_client_event_msg_t *event, void *arg)
 void hantek_init(void)
 {
     s_ctx.done = xSemaphoreCreateBinary();
+    s_ctx.rd_chunk = 512;
     s_ctx.cap_buf = (uint8_t *)heap_caps_malloc(CAPTURE_MAX, MALLOC_CAP_SPIRAM);
     s_read_ts = (int64_t *)heap_caps_malloc(READ_TS_MAX * sizeof(int64_t),
                                             MALLOC_CAP_SPIRAM);

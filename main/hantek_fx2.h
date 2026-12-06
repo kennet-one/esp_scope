@@ -43,6 +43,10 @@ uint32_t hantek_current_samplerate(void);
 uint8_t hantek_gain_idx(void);
 uint8_t hantek_channels(void);
 uint8_t hantek_read_channel(void);   // which channel the stats inspect (1|2)
+size_t hantek_rd_chunk(void);         // bulk IN read size per transfer
+int hantek_set_rd_chunk(size_t bytes); // 512..16384, multiple of 512
+uint8_t hantek_bulk_ep(void);         // bulk IN endpoint in use (e.g. 0x86)
+int hantek_set_bulk_ep(uint8_t addr); // switch among descriptor-exposed endpoints
 int hantek_set_read_channel(uint8_t ch);
 float hantek_mv_per_digit(void);     // calibrated scale for the current gain
 int hantek_vcal(float reference_mvpp, float *digits_out); // calibrate current gain vs known Vpp

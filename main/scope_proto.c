@@ -131,10 +131,11 @@ static void fmt_stats(const hantek_stats_t *st, char *out, size_t out_len)
 
 static void cmd_status(char *reply, size_t reply_len)
 {
-	snprintf(reply, reply_len, "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f",
+	snprintf(reply, reply_len, "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f rd=%u ep=0x%02x",
 		 state_name(), (unsigned long)hantek_current_samplerate(),
 		 (unsigned)hantek_read_channel(), (unsigned)hantek_channels(),
-		 (int)hantek_gain_idx(), hantek_mv_per_digit());
+		 (int)hantek_gain_idx(), hantek_mv_per_digit(),
+		 (unsigned)hantek_rd_chunk(), (unsigned)hantek_bulk_ep());
 }
 
 /* scope.ch <1|2>: select which channel the stats/waveform inspect. */
@@ -260,6 +261,41 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 		} else {
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply), "usage: scope.test <Hz 0..200000>");
+		}
+	} else if (strncmp(text, "scope.rd ", 9) == 0) {
+		long bytes = 0;
+		if (sscanf(text + 9, "%ld", &bytes) == 1 && bytes >= 0) {
+			if (bytes == 0) bytes = 512;   /* reset to the honest default */
+			int rc = hantek_set_rd_chunk((size_t)bytes);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok rd=%lu",
+					 (unsigned long)hantek_rd_chunk());
+			} else {
+				*err = ESP_ERR_INVALID_ARG;
+				snprintf(reply, sizeof(reply),
+					 "usage: scope.rd <512..16384, multiple of 512>");
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.rd <512..16384, multiple of 512>");
+		}
+	} else if (strncmp(text, "scope.ep ", 9) == 0) {
+		unsigned ep = 0;
+		if (sscanf(text + 9, "%x", &ep) == 1 && ep > 0 && ep <= 0xFF) {
+			int rc = hantek_set_bulk_ep((uint8_t)ep);
+			if (rc == 0) {
+				snprintf(reply, sizeof(reply), "ok ep=0x%02x",
+					 (unsigned)hantek_bulk_ep());
+			} else {
+				*err = ESP_ERR_INVALID_ARG;
+				snprintf(reply, sizeof(reply),
+					 "ep 0x%02x not in descriptor", ep);
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.ep <hex, e.g. 0x86>");
 		}
 	} else if (strncmp(text, "scope.sr ", 9) == 0) {
 		long sps = -1;
