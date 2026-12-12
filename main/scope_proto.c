@@ -152,9 +152,11 @@ static void cmd_status(char *reply, size_t reply_len)
 				  ESP_OK;
 	char ip[16] = "none";
 	(void)km_netif_sta_ip4(ip, sizeof(ip));
+	char gw[16] = "none";
+	(void)km_netif_sta_gw4(gw, sizeof(gw));
 	snprintf(reply, reply_len,
 		 "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f rd=%u ep=0x%02x ver=%s "
-		 "ota=%s ip=%s rr=%d netif=%d",
+		 "ota=%s ip=%s gw=%s rr=%d netif=%d",
 		 state_name(), (unsigned long)hantek_current_samplerate(),
 		 (unsigned)hantek_read_channel(), (unsigned)hantek_channels(),
 		 (int)hantek_gain_idx(), hantek_mv_per_digit(),
@@ -162,7 +164,7 @@ static void cmd_status(char *reply, size_t reply_len)
 		 app ? app->version : "?",
 		 !ota_known ? "?" :
 			(ota_state == ESP_OTA_IMG_VALID ? "val" : "pend"),
-		 ip, (int)esp_reset_reason(),
+		 ip, gw, (int)esp_reset_reason(),
 		 km_netif_node_enabled() ? 1 : 0);
 }
 
@@ -251,10 +253,134 @@ static void tcp_test_task(void *argp)
 	vTaskDelete(NULL);
 }
 
+/* Accept/pre-check path (result == NULL): match the command WITHOUT
+ * side effects and WITHOUT logging. The V2 layer calls this once for
+ * "does this node know the command" and then again with a result
+ * buffer for the real execution; executing in BOTH calls ran every
+ * command twice and — once commands got fast (async tcp) — raced two
+ * tasks through the vprintf hook, corrupting tinystdio state and
+ * panicking on a BREAK assert (2026-12-13, coredump + live console).
+ * Keep this table in sync with the branch chain below. */
+static bool scope_command_known(const char *text)
+{
+	if (strcmp(text, "scope.status") == 0) return true;
+	if (strcmp(text, "scope.scan") == 0) return true;
+	if (strncmp(text, "scope.cfg ", 10) == 0) return true;
+	if (strncmp(text, "scope.cap ", 10) == 0) return true;
+	if (strncmp(text, "scope.ch ", 9) == 0) return true;
+	if (strncmp(text, "scope.cal ", 10) == 0) return true;
+	if (strncmp(text, "scope.vcal ", 10) == 0) return true;
+	if (strncmp(text, "scope.test ", 11) == 0) return true;
+	if (strncmp(text, "scope.rd ", 9) == 0) return true;
+	if (strncmp(text, "scope.dup ", 10) == 0) return true;
+	if (strncmp(text, "scope.ep ", 9) == 0) return true;
+	if (strncmp(text, "scope.sr ", 9) == 0) return true;
+	if (strncmp(text, "scope.rcal ", 11) == 0) return true;
+	if (strncmp(text, "scope.wfp ", 10) == 0) return true;
+	if (strncmp(text, "scope.tcp ", 10) == 0) return true;
+	if (strncmp(text, "scope.netif ", 12) == 0) return true;
+	if (strncmp(text, "scope.ping ", 11) == 0) return true;
+	if (strncmp(text, "scope.wfb ", 10) == 0) return true;
+	if (strncmp(text, "scope.raw ", 10) == 0) return true;
+	if (strncmp(text, "scope.wf ", 8) == 0) return true;
+	return false;
+}
+
+/* ---------------- ICMP probe (lwIP raw socket) ----------------
+ * Bisect tool: ICMP echo through the same netif/tunnel path — if
+ * ping works but TCP connects time out, the failure is TCP-specific;
+ * if ping dies too, the rx handoff into lwIP is broken. */
+
+typedef struct {
+	uint32_t ip4;
+	uint8_t count;
+} ping_arg_t;
+
+static volatile bool s_ping_busy = false;
+
+static uint16_t ping_cksum(uint16_t *p, size_t bytes)
+{
+	uint32_t sum = 0;
+	while (bytes > 1) {
+		sum += *p++;
+		bytes -= 2;
+	}
+	if (bytes == 1)
+		sum += *(uint8_t *)p;
+	sum = (sum >> 16) + (sum & 0xFFFF);
+	sum += (sum >> 16);
+	return (uint16_t)(~sum);
+}
+
+static void ping_task(void *argp)
+{
+	ping_arg_t a = *(ping_arg_t *)argp;
+	free(argp);
+
+	int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+	if (fd < 0) {
+		ESP_LOGE(TAG, "PING socket rc=%d", errno);
+		s_ping_busy = false;
+		vTaskDelete(NULL);
+	}
+	struct sockaddr_in dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.sin_family = AF_INET;
+	dst.sin_addr.s_addr = a.ip4;
+
+	uint8_t pkt[64];
+	uint32_t ok = 0, sent = 0;
+	for (uint32_t seq = 0; seq < a.count; seq++) {
+		memset(pkt, 0, sizeof(pkt));
+		pkt[0] = 8; /* echo request */
+		pkt[1] = 0;
+		*(uint16_t *)(pkt + 4) = htons((uint16_t)(seq + 1)); /* id */
+		*(uint16_t *)(pkt + 6) = htons((uint16_t)seq);       /* seq */
+		*(uint16_t *)(pkt + 2) = ping_cksum((uint16_t *)pkt, sizeof(pkt));
+		if (sendto(fd, pkt, sizeof(pkt), 0,
+			   (struct sockaddr *)&dst, sizeof(dst)) >= 0)
+			sent++;
+		/* wait up to 1.5s for a reply */
+		uint8_t in[128];
+		for (int spin = 0; spin < 15; spin++) {
+			fd_set rset;
+			FD_ZERO(&rset);
+			FD_SET(fd, &rset);
+			struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+			if (select(fd + 1, &rset, NULL, NULL, &tv) <= 0)
+				continue;
+			struct sockaddr_in from;
+			socklen_t fl = sizeof(from);
+			int n = recvfrom(fd, in, sizeof(in), 0,
+					 (struct sockaddr *)&from, &fl);
+			if (n >= 36 && in[20] == 0) {
+				uint16_t rid = (uint16_t)((in[24] << 8) | in[25]);
+				uint16_t rseq = (uint16_t)((in[26] << 8) | in[27]);
+				if (rid == (uint16_t)(seq + 1) && rseq == (uint16_t)seq) {
+					ok++;
+					break;
+				}
+			}
+		}
+		vTaskDelay(pdMS_TO_TICKS(200));
+	}
+	close(fd);
+	ESP_LOGI(TAG, "PING %u.%u.%u.%u sent=%u ok=%u",
+		 (a.ip4 >> 0) & 0xFF, (a.ip4 >> 8) & 0xFF,
+		 (a.ip4 >> 16) & 0xFF, (a.ip4 >> 24) & 0xFF,
+		 (unsigned)sent, (unsigned)ok);
+	s_ping_busy = false;
+	vTaskDelete(NULL);
+}
+
 bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			  size_t result_size)
 {
 	if (!text) return false;
+	/* no-buffer call = accept/pre-check: match only, never execute
+	 * (see scope_command_known above for why) */
+	if (!result || result_size == 0)
+		return scope_command_known(text);
 	ESP_LOGI(TAG, "cmd rx: \"%s\" (result_size=%u)", text,
 		 (unsigned)result_size);
 	esp_err_t local_err = ESP_OK;
@@ -521,6 +647,43 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 		} else {
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.tcp <ip> <port> <kb 1..4096>");
+		}
+	} else if (strncmp(text, "scope.ping ", 11) == 0) {
+		/* ICMP echo through the netif tunnel; reply via PING log line */
+		char ip[40];
+		int count = 4;
+		if (sscanf(text + 11, "%39s %d", ip, &count) >= 1 &&
+		    count > 0 && count <= 20) {
+			uint32_t ip4 = 0;
+			if (inet_pton(AF_INET, ip, &ip4) != 1) {
+				snprintf(reply, sizeof(reply), "ping bad ip");
+			} else if (s_ping_busy) {
+				snprintf(reply, sizeof(reply), "ping busy");
+			} else {
+				ping_arg_t *a = malloc(sizeof(*a));
+				if (!a) {
+					snprintf(reply, sizeof(reply), "ping no mem");
+				} else {
+					a->ip4 = ip4;
+					a->count = (uint8_t)count;
+					if (xTaskCreate(ping_task, "scope_ping",
+							4096, a, 5,
+							NULL) == pdPASS) {
+						s_ping_busy = true;
+						snprintf(reply, sizeof(reply),
+							 "ok ping %s x%d "
+							 "(result in PING log)",
+							 ip, count);
+					} else {
+						free(a);
+						snprintf(reply, sizeof(reply),
+							 "ping spawn failed");
+					}
+				}
+			}
+		} else {
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.ping <ip> [count 1..20]");
 		}
 	} else if (strncmp(text, "scope.netif ", 12) == 0) {
 		/* NVS gate for the phase-2 STA netif (no-rebuild bisect switch):

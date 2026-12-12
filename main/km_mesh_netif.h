@@ -36,6 +36,16 @@ void km_netif_rx(mesh_addr_t *from, mesh_data_t *data);
  * Returns false when the netif is down or has no IP yet. */
 bool km_netif_sta_ip4(char *buf, size_t len);
 
+/* Child: write the mesh STA gateway IPv4 into buf. Returns false when
+ * no gateway is set (no default route — connect() to off-subnet
+ * targets will time out). */
+bool km_netif_sta_gw4(char *buf, size_t len);
+
+/* Child: tell the netif glue the V2 root identity MAC. Once set, the
+ * STA transmit routes frames P2P straight to the root (the proven V2
+ * path) instead of the crash-prone MESH_DATA_TODS path. */
+void km_netif_node_set_root(const uint8_t mac[6]);
+
 /* NVS-persisted gate for the child STA netif (default enabled):
  * `scope.netif 0` disables km_netif_node_start on the next
  * boot/rejoin — a no-rebuild bisect switch for netif regressions. */

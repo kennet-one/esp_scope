@@ -22,6 +22,8 @@
 #include "esp_mesh.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lwip/ip4_addr.h"
 #include "dhcpserver/dhcpserver.h"
 #include "nvs.h"
@@ -49,35 +51,95 @@ static esp_netif_t *s_netif_ap  = NULL;   /* root: mesh-side AP netif   */
 static esp_netif_t *s_netif_sta = NULL;   /* child: mesh-side STA netif */
 static bool s_is_root = false;
 
+/* V2 root identity: once known, child TX routes frames P2P straight to
+ * the root MAC — the same esp_mesh_send(MESH_DATA_P2P) path the V2
+ * broker exercises 24/7. The stock MESH_DATA_TODS path (used as the
+ * fallback) reliably corrupts the closed mesh lib under load on this
+ * topology: three coredumps 13.12 show the libmesh 'MNWK' task jumping
+ * to garbage/PSRAM addresses ~1s into a TCP blast, on three different
+ * builds (async/match/pacing) — TODS itself is the trigger, not the
+ * pacing or the command context. */
+static uint8_t s_root_mac[6] = {0};
+static volatile bool s_root_known = false;
+
 /* ---------------- transmit paths ---------------- */
 
-/* root AP -> child: P2P to the dst MAC from the eth header
- * (MESH_PROTO_STA on the wire: the child's rx feeds it to its STA netif) */
+/* KM wire format: IP-over-mesh frames ride INSIDE MESH_PROTO_BIN
+ * packets — [0x4B 0x4D | raw eth frame] — demultiplexed by magic in
+ * the app's mesh_rx_task before the V2 branch. Rationale (13.12,
+ * three coredumps): libmesh's own AP/STA-proto internal IP plane
+ * ('ip_internal_network' example feature) corrupts its state and
+ * panics the closed 'MNWK' task ~1s into any sustained flow on this
+ * topology — every scope.tcp run, on three different builds. The
+ * BIN proto plane is what the whole KeeMASH fleet runs 24/7 (and the
+ * 1440B bulk channel proved large BIN frames E2E), so the netif
+ * frames tunnel through it instead. The libmesh AP/STA-proto plane is
+ * never touched on the wire again. */
+#define KM_NETIF_MAGIC0 0x4B
+#define KM_NETIF_MAGIC1 0x4D
+
+static esp_err_t tunnel_send(const uint8_t dst[6], const void *frame,
+                             size_t len)
+{
+    if (len < 14 || len > 1470 - 2)
+        return ESP_ERR_INVALID_ARG;
+    uint8_t *buf = malloc(2 + len);
+    if (!buf)
+        return ESP_ERR_NO_MEM;
+    buf[0] = KM_NETIF_MAGIC0;
+    buf[1] = KM_NETIF_MAGIC1;
+    memcpy(buf + 2, frame, len);
+    mesh_data_t data = {
+        .data = buf,
+        .size = 2 + len,
+        .proto = MESH_PROTO_BIN,
+        .tos = MESH_TOS_P2P,
+    };
+    esp_err_t err;
+    if (dst) {
+        mesh_addr_t a;
+        memcpy(a.addr, dst, sizeof(a.addr));
+        err = esp_mesh_send(&a, &data, MESH_DATA_P2P, NULL, 0);
+    } else {
+        /* no dst: only valid once the V2 root identity is known */
+        if (!s_root_known) {
+            free(buf);
+            return ESP_ERR_INVALID_STATE;
+        }
+        mesh_addr_t a;
+        memcpy(a.addr, s_root_mac, sizeof(a.addr));
+        err = esp_mesh_send(&a, &data, MESH_DATA_P2P, NULL, 0);
+    }
+    free(buf);
+    return err;
+}
+
+/* root AP -> child: P2P to the dst MAC from the eth header;
+ * broadcast fans out over the mesh routing table */
 static esp_err_t root_ap_transmit(void *h, void *buffer, size_t len)
 {
     static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    km_netif_driver_t *drv = h;
-    mesh_data_t data = {
-        .data = buffer,
-        .size = len,
-        .proto = MESH_PROTO_STA,
-        .tos = MESH_TOS_P2P,
-    };
-    mesh_addr_t dst;
-    memcpy(dst.addr, buffer, 6);
-    if (memcmp(dst.addr, bcast, 6) == 0) {
-        /* broadcast: fan out over the mesh routing table */
+    (void)h;
+    /* Pace mesh TX (broker rc.16 lesson + 13.12): lwIP pushes at full
+     * speed; the mesh adapter mutex goes hot and libmesh corrupts
+     * under sustained back-to-back sends. 1ms every 2nd frame. */
+    static uint32_t s_tx_frames = 0;
+    if ((s_tx_frames++ & 0x1) == 0)
+        vTaskDelay(1);
+    const uint8_t *dst = (const uint8_t *)buffer;
+    if (memcmp(dst, bcast, 6) == 0) {
         static mesh_addr_t table[KM_RTBL_ENTRIES];
         int n = 0;
         esp_mesh_get_routing_table(table, sizeof(table), &n);
+        esp_err_t err = ESP_OK;
         for (int i = 0; i < n; i++) {
-            if (memcmp(table[i].addr, drv->sta_mac, 6) == 0)
-                continue;
-            (void)esp_mesh_send(&table[i], &data, MESH_DATA_P2P, NULL, 0);
+            esp_err_t e = tunnel_send(table[i].addr, buffer, len);
+            if (e != ESP_OK)
+                err = e;
         }
-        return ESP_OK;
+        return err;
     }
-    return esp_mesh_send(&dst, &data, MESH_DATA_P2P, NULL, 0);
+    return tunnel_send(dst, buffer, len);
 }
 
 static esp_err_t root_ap_transmit_wrap(void *h, void *buffer, size_t len,
@@ -87,18 +149,15 @@ static esp_err_t root_ap_transmit_wrap(void *h, void *buffer, size_t len,
     return root_ap_transmit(h, buffer, len);
 }
 
-/* child STA -> root -> LAN: toDS (MESH_PROTO_AP on the wire; the root's
- * rx feeds it to its AP netif) */
+/* child STA -> root -> LAN: tunneled to the root (V2 identity MAC);
+ * never MESH_DATA_TODS / MESH_PROTO_AP on the wire (see tunnel_send) */
 static esp_err_t node_sta_transmit(void *h, void *buffer, size_t len)
 {
     (void)h;
-    mesh_data_t data = {
-        .data = buffer,
-        .size = len,
-        .proto = MESH_PROTO_AP,
-        .tos = MESH_TOS_P2P,
-    };
-    return esp_mesh_send(NULL, &data, MESH_DATA_TODS, NULL, 0);
+    static uint32_t s_tx_frames = 0;
+    if ((s_tx_frames++ & 0x1) == 0)
+        vTaskDelay(1);
+    return tunnel_send(NULL, buffer, len);
 }
 
 static esp_err_t node_sta_transmit_wrap(void *h, void *buffer, size_t len,
@@ -310,6 +369,28 @@ bool km_netif_sta_ip4(char *buf, size_t len)
     return true;
 }
 
+bool km_netif_sta_gw4(char *buf, size_t len)
+{
+    if (!buf || len < 16 || !s_netif_sta)
+        return false;
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(s_netif_sta, &ip) != ESP_OK)
+        return false;
+    snprintf(buf, len, IPSTR, IP2STR(&ip.gw));
+    return ip.gw.addr != 0;
+}
+
+void km_netif_node_set_root(const uint8_t mac[6])
+{
+    if (!mac)
+        return;
+    static const uint8_t zero[6] = {0};
+    if (memcmp(mac, zero, 6) == 0)
+        return;
+    memcpy(s_root_mac, mac, sizeof(s_root_mac));
+    s_root_known = true;
+}
+
 bool km_netif_node_enabled(void)
 {
     nvs_handle_t h;
@@ -337,18 +418,19 @@ esp_err_t km_netif_node_set_enabled(bool enable)
 void km_netif_rx(mesh_addr_t *from, mesh_data_t *data)
 {
     (void)from;
-    esp_netif_t *netif;
-    if (s_is_root) {
-        if (data->proto != MESH_PROTO_AP)
-            return;
-        netif = s_netif_ap;
-    } else {
-        if (data->proto != MESH_PROTO_STA)
-            return;
-        netif = s_netif_sta;
-    }
-    if (!netif || data->size < 14 || data->size > 1600)
+    esp_netif_t *netif = s_is_root ? s_netif_ap : s_netif_sta;
+    if (!netif || !data || !data->data)
         return;
+    /* app demuxer feeds only KM-tunneled frames here (BIN + magic,
+     * see tunnel_send); a stray proto-AP/STA frame must never reach
+     * lwIP through the libmesh IP plane again */
+    if (data->proto != MESH_PROTO_BIN)
+        return;
+    if (data->size < 2 + 14 || data->data[0] != KM_NETIF_MAGIC0 ||
+        data->data[1] != KM_NETIF_MAGIC1)
+        return;
+    const uint8_t *frame = data->data + 2;
+    size_t len = data->size - 2;
 
     /* CRITICAL (crash-loop 2026-12-12, coredump: panic in libmesh task,
      * esp_psram_check_ptr_addr, reset_reason=4): wlanif_input ->
@@ -358,12 +440,10 @@ void km_netif_rx(mesh_addr_t *from, mesh_data_t *data)
      * buffer here means lwIP reads a frame that is being overwritten
      * under it -> corrupted frames -> heap damage -> random panics.
      * The correct custom-driver contract: a private heap copy, passed
-     * as BOTH buffer and eb, freed by our netif_free after lwIP is done.
-     * (The stock IDF example has the same latent bug with its static
-     * buffer; it only survives on a quiet bench link.) */
-    void *copy = malloc(data->size);
+     * as BOTH buffer and eb, freed by our netif_free after lwIP is done. */
+    void *copy = malloc(len);
     if (!copy)
         return;
-    memcpy(copy, data->data, data->size);
-    esp_netif_receive(netif, copy, data->size, copy);
+    memcpy(copy, frame, len);
+    esp_netif_receive(netif, copy, len, copy);
 }

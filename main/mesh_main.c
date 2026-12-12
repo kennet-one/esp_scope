@@ -186,6 +186,9 @@ static void update_topology(void)
 	uint8_t root_mac[6] = {0};
 	uint8_t parent_mac[6] = {0};
 	(void)mesh_v2_node_get_root_mac(root_mac);
+	/* phase 2: once the V2 root identity is known, route the IP-over-
+	 * mesh STA transmit P2P to the root (TODS corrupts libmesh here) */
+	km_netif_node_set_root(root_mac);
 	portENTER_CRITICAL(&s_runtime_lock);
 	memcpy(parent_mac, s_parent_addr.addr, sizeof(parent_mac));
 	portEXIT_CRITICAL(&s_runtime_lock);
@@ -399,8 +402,13 @@ static void mesh_rx_task(void *arg)
 			else vTaskDelay(pdMS_TO_TICKS(50));
 			continue;
 		}
-		/* TCP-over-mesh phase 2: eth frames (netif plane) vs V2/bulk (BIN) */
-		if (data.proto == MESH_PROTO_AP || data.proto == MESH_PROTO_STA) {
+		/* TCP-over-mesh phase 2: IP frames tunnel INSIDE BIN packets
+		 * (KM magic prefix) — demux BEFORE the V2 branch. The raw
+		 * MESH_PROTO_AP/STA plane is libmesh's internal IP feature
+		 * and corrupts under load here (13.12 crash x3, coredumps);
+		 * it must never carry netif frames on the wire again. */
+		if (data.proto == MESH_PROTO_BIN && data.size >= 16 &&
+		    rx_buffer[0] == 0x4B && rx_buffer[1] == 0x4D) {
 			km_netif_rx(&from, &data);
 			continue;
 		}
