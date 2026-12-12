@@ -13,6 +13,7 @@ static const char *TAG = "scope_proto";
 
 #define CAP_MS_MAX 10000
 #define WF_POINTS_MAX 1024          // min/max pairs, 2 bytes per point
+#define KM_BULK_RAW_MAX (248 * 1024) // clamp: root ring is 256K, drops overflow
 /* Line budget of the V2 tunnel log line (150) as actually consumed:
  * "[date time] " (22, prepended by capture_log_line) + "I (uptime) "
  * (11-12) + "scope_proto: " (13) + "WFCHUNK wfi=NN|" (14) = ~61 chars,
@@ -412,6 +413,46 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.wfb <points 1..%d>", WF_POINTS_MAX);
+		}
+	} else if (strncmp(text, "scope.raw ", 10) == 0) {
+		/* Phase 1.5: ship the raw capture buffer over the bulk channel.
+		 * Root ring is 256K and drops what doesn't fit, so clamp to
+		 * 248K (a hair under) - the sender is the integrity owner. */
+		long want = 0;
+		if (sscanf(text + 10, "%ld", &want) == 1 && want > 0 &&
+		    want <= KM_BULK_RAW_MAX) {
+			const uint8_t *cap = hantek_last_capture();
+			size_t len = hantek_last_capture_len();
+			if (!cap || len < 2) {
+				*err = ESP_ERR_INVALID_STATE;
+				snprintf(reply, sizeof(reply),
+					 "no capture (run scope.cap first)");
+			} else {
+				size_t n = (size_t)want < len ? (size_t)want : len;
+				uint32_t crc = crc32_ieee(cap, n);
+				size_t pkts = 0;
+				int rc = km_bulk_send(KM_BULK_TYPE_RAW, cap, n, &pkts);
+				if (rc == 0) {
+					const hantek_stats_t *st = hantek_last_stats();
+					snprintf(reply, sizeof(reply),
+						 "ok raw bytes=%u of=%u pkts=%u ck=%08lx"
+						 " r=%lu ch=%u ms=%u",
+						 (unsigned)n, (unsigned)len,
+						 (unsigned)pkts,
+						 (unsigned long)crc,
+						 (unsigned long)st->eff_rate_hz,
+						 (unsigned)hantek_channels(),
+						 (unsigned)(st->duration_us / 1000));
+				} else {
+					*err = ESP_ERR_INVALID_STATE;
+					snprintf(reply, sizeof(reply),
+						 "raw send rc=%d", rc);
+				}
+			}
+		} else {
+			*err = ESP_ERR_INVALID_ARG;
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.raw <bytes 1..%d>", KM_BULK_RAW_MAX);
 		}
 	} else if (strncmp(text, "scope.wf ", 8) == 0) {
 		int points = 0, chunk = -1;

@@ -9,6 +9,7 @@ extern "C" {
 #define KM_BULK_MAGIC   0x4B4D6231u   /* "KMb1" */
 #define KM_BULK_HDR_LEN 13
 #define KM_BULK_TYPE_WF 1             /* waveform view (min/max pairs) */
+#define KM_BULK_TYPE_RAW 2            /* raw capture bytes (interleaved ch) */
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;

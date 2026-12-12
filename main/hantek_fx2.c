@@ -22,13 +22,28 @@ static const char *TAG = "hantek";
 
 /* OpenHantek fixedSampleRates table (modelDSO6022.cpp): rate, id, index */
 typedef struct { uint32_t rate; uint8_t id; uint8_t index; } rate_entry_t;
-static const rate_entry_t k_rates[20] = {
-    {100, 102, 0}, {200, 104, 1}, {500, 110, 2}, {1000, 120, 3},
-    {2000, 140, 4}, {5000, 1, 5}, {10000, 1, 6}, {20000, 2, 7},
-    {50000, 5, 8}, {100000, 10, 9}, {200000, 10, 10}, {500000, 10, 11},
-    {1000000, 10, 12}, {2000000, 10, 13}, {5000000, 10, 14},
-    {10000000, 10, 15}, {12000000, 12, 16}, {15000000, 15, 17},
-    {24000000, 24, 18}, {48000000, 48, 19},
+/* TRUE samplerate table, verified 2026-12-12 over direct USB (pc_rates_sweep):
+ * the fw rate code's first byte IS the rate in MS/s (1,2,5,10,24,48), and for
+ * sub-MS/s rates 100+n -> n x 10 kS/s (102->20k, 104->40k, 110->100k, 120->200k,
+ * 140->400k). The second byte is a sequence tag, not a rate selector. The old
+ * table (a wrong OpenHantek mapping) was off by up to 100x - e.g. idx9 code
+ * [10,9] really streams 10 MS/s, which is why the FIFO fragmented at any host
+ * pace below ~10 MB/s and f scattered several percent per window. */
+#define HANTEK_RATE_COUNT 11
+static const rate_entry_t k_rates[HANTEK_RATE_COUNT] = {
+    {20000, 102, 0},   {40000, 104, 1},   {100000, 110, 2},
+    {200000, 120, 3},  {400000, 140, 4},  {1000000, 1, 6},
+    {2000000, 2, 7},   {5000000, 5, 8},   {10000000, 10, 9},
+    {24000000, 24, 0}, {48000000, 48, 0},
+};
+/* True per-channel stream rates, measured 2026-12-12 over direct USB
+ * (pc_truth/pc_rates_sweep: tight-loop LSQ on a fresh stream, 0.02-0.7%
+ * spread for idx0..8; idx9/idx10 measured on a fragmented laptop path,
+ * +-3%). Same hex fw as embedded here, so they hold for this build.
+ * NVS overrides (scope.rcal / cal_load) still win over these. */
+static const uint32_t k_true_rates[HANTEK_RATE_COUNT] = {
+    20000, 40000, 99982, 200080, 400200, 1000099, 2000194, 4999553,
+    9895076, 21740000, 36880000,
 };
 /* gain value per V/div index (20m,50m,100m,200m,500m,1V,2V,5V) + mV/digit */
 static const uint8_t k_gain_val[8] = {10, 10, 10, 5, 2, 1, 1, 1};
@@ -58,14 +73,11 @@ typedef struct {
     uint8_t *cap_buf;
     size_t cap_len;
     /* Bulk IN read size per transfer (runtime-tunable via scope.rd).
-     * The FX2 firmware re-serves stale FIFO content on fast polls on
-     * BOTH bulk IN endpoints (EP2 0x82 and EP6 0x86 - tested 2026-12-06:
-     * dup factor 4.26 at 512B reads, 5.59 at 16384B reads, endpoint-
-     * independent). The per-capture LSQ rate keeps f honest, but the
-     * duplicate pattern is only uniform enough to cancel cleanly at
-     * 512B single-packet reads: at 16384B transfers the whole re-served
-     * blocks bias f about -4.6% (970 -> 926 Hz measured). Default 512 =
-     * the validated honest mode; bigger sizes stay available for
+     * History note (06.12): the old "FX2 re-serves stale FIFO blocks"
+     * theory is REFUTED - hantek_dup_scan() found zero byte-identical
+     * blocks in the live stream; the observed "dup factor" was the
+     * laptop reader's own throttled loop. rd=512 stays the default as
+     * the thoroughly validated mode; bigger sizes stay available for
      * experiments via scope.rd. */
     size_t rd_chunk;
     volatile hantek_state_t state;
@@ -75,9 +87,10 @@ typedef struct {
 /* Bulk IN endpoints the current device descriptor exposes (probe fills). */
 static uint8_t s_bulk_eps[4];
 static size_t s_bulk_ep_count;
+static hantek_stats_t s_last_stats;
 
 static hantek_ctx_t s_ctx = {
-    .sample_idx = 9,   // default 100 kS/s
+    .sample_idx = 5,   // default 1 MS/s (true-table index 5)
     .gain_idx = 5,     // default 1 V/div (gain 1)
     .channels = 1,     // single probe
     .read_ch = 1,      // stats inspect channel 1 by default
@@ -93,7 +106,7 @@ static size_t *s_read_cum;
 static float s_mv_digit[8];
 /* Crystal-true S/s per sample_idx, calibrated once against the scope's
  * crystal-derived cal output (scope.rcal). 0 = not calibrated (LSQ used). */
-static uint32_t s_rate_cal[20];
+static uint32_t s_rate_cal[HANTEK_RATE_COUNT];
 
 static void cal_load(void)
 {
@@ -108,7 +121,7 @@ static void cal_load(void)
             s_mv_digit[g] = (float)(mvx16) / 16.0f;
         }
     }
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < HANTEK_RATE_COUNT; i++) {
         char key[8];
         snprintf(key, sizeof(key), "sr%d", i);
         uint32_t sr = 0;
@@ -174,7 +187,7 @@ int hantek_rate_cal(float true_hz, uint32_t *lsq_out)
     double r_true = (double)st.eff_rate_hz * (double)true_hz
                     / (double)st.freq_hz;
     if (r_true < 1000.0 || r_true > 60000000.0) return -4;
-    uint8_t idx = s_ctx.sample_idx < 20 ? s_ctx.sample_idx : 0;
+    uint8_t idx = s_ctx.sample_idx < HANTEK_RATE_COUNT ? s_ctx.sample_idx : 0;
     s_rate_cal[idx] = (uint32_t)(r_true + 0.5);
     nvs_handle_t h;
     if (nvs_open("hantek", NVS_READWRITE, &h) == ESP_OK) {
@@ -190,7 +203,7 @@ int hantek_rate_cal(float true_hz, uint32_t *lsq_out)
 
 int hantek_rate_cal_clear(void)
 {
-    uint8_t idx = s_ctx.sample_idx < 20 ? s_ctx.sample_idx : 0;
+    uint8_t idx = s_ctx.sample_idx < HANTEK_RATE_COUNT ? s_ctx.sample_idx : 0;
     s_rate_cal[idx] = 0;
     nvs_handle_t h;
     if (nvs_open("hantek", NVS_READWRITE, &h) == ESP_OK) {
@@ -247,7 +260,7 @@ int hantek_test_output(uint32_t hz)
 
 int hantek_rate_set(uint32_t sps)
 {
-    uint8_t idx = s_ctx.sample_idx < 20 ? s_ctx.sample_idx : 0;
+    uint8_t idx = s_ctx.sample_idx < HANTEK_RATE_COUNT ? s_ctx.sample_idx : 0;
     if (sps == 0) return hantek_rate_cal_clear();
     if (sps < 1000 || sps > 60000000) return -1;
     s_rate_cal[idx] = sps;
@@ -278,9 +291,9 @@ size_t hantek_rd_chunk(void) { return s_ctx.rd_chunk; }
 
 int hantek_set_rd_chunk(size_t bytes)
 {
-    /* One transfer must stay a multiple of the 512B endpoint MPS, fit the
-     * capture buffer granularity and complete within the 150ms read
-     * timeout at true production (199,585 B/s -> 16384B takes ~82ms). */
+    /* Manual override (multiple of the 512B endpoint MPS, 512..16384).
+     * hantek_cfg_table auto-picks a size that fills in <= ~50 ms at the
+     * current rate; use this only for live experiments. */
     if (bytes < 512 || bytes > 16384 || (bytes % 512) != 0) return -1;
     s_ctx.rd_chunk = bytes;
     return 0;
@@ -314,6 +327,7 @@ int hantek_set_read_channel(uint8_t ch)
     return 0;
 }
 const uint8_t *hantek_last_capture(void) { return s_ctx.cap_buf; }
+const hantek_stats_t *hantek_last_stats(void) { return &s_last_stats; }
 
 size_t hantek_dup_scan(uint32_t *adj, uint32_t *d2, uint32_t *d3, uint32_t *blocks)
 {
@@ -448,7 +462,8 @@ static esp_err_t fx2_upload_fw(usb_device_handle_t dev)
 int hantek_cfg_table(uint8_t sample_idx, uint8_t gain_idx, uint8_t channels)
 {
     if (s_ctx.state != HANTEK_STATE_READY || !s_ctx.dev) return -1;
-    if (sample_idx >= 20 || gain_idx >= 8 || (channels != 1 && channels != 2))
+    if (sample_idx >= HANTEK_RATE_COUNT || gain_idx >= 8
+        || (channels != 1 && channels != 2))
         return -2;
     const uint8_t gain[2] = {k_gain_val[gain_idx], gain_idx};
     const uint8_t rate[2] = {k_rates[sample_idx].id, k_rates[sample_idx].index};
@@ -465,6 +480,17 @@ int hantek_cfg_table(uint8_t sample_idx, uint8_t gain_idx, uint8_t channels)
     s_ctx.gain_idx = gain_idx;
     s_ctx.channels = channels;
     s_ctx.samplerate = k_rates[sample_idx].rate;
+    /* Auto-tune the bulk read size so one transfer fills in <= ~50 ms
+     * (the read timeout is 150 ms): big reads sustain the true stream
+     * pace (small reads cap the host at ~0.9 MB/s and fragment anything
+     * faster); at low rates a too-big read would hit the timeout. */
+    {
+        size_t want = (size_t)s_ctx.samplerate * (size_t)channels / 20;
+        want = (want + 511) & ~(size_t)511;
+        if (want < 512) want = 512;
+        if (want > 16384) want = 16384;
+        s_ctx.rd_chunk = want;
+    }
     ESP_LOGI(TAG, "configured: %lu S/s, V/div idx %d (gain %d), %d ch",
              (unsigned long)s_ctx.samplerate, gain_idx, k_gain_val[gain_idx],
              channels);
@@ -513,10 +539,13 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
      * corrupt the stream). The tight loop with the per-capture LSQ rate
      * estimate keeps f honest (the duplication factor cancels inside
      * f = edges * rate / span because both sides scale together).
-     * NOTE(v21): single-packet (512B) reads let the FX2 firmware re-serve
-     * stale FIFO content ~4.26x; multi-packet transfers (16384B, the
-     * libusb/OpenHantek host pattern) are expected to read at true
-     * production - runtime-tunable via `scope.rd` for live A/B. */
+     * NOTE(v22, 2026-12-12): the truth from the direct-USB sweep - the
+     * old rate table was wrong (idx9 was really 10 MS/s, not 100 kS/s),
+     * so every read loop fragmented the stream: 512B reads cap the host
+     * near ~0.9 MB/s and anything above that pace overflows the endpoint
+     * FIFO. Fresh-stream captures need true_rate <= host pace; the
+     * auto-rd (big transfers) raises the sustainable pace accordingly.
+     * Runtime-tunable via `scope.rd` for live A/B. */
     do {
         size_t got = 0;
         esp_err_t e = bulk_read(s_ctx.dev, s_ctx.bulk_ep,
@@ -619,10 +648,27 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
                 (uint32_t)(((float)(total / stride) * 1e6f) /
                            (float)stats->duration_us);
         }
-        /* Crystal-true rate (scope.rcal) wins over the LSQ estimate;
-         * the edge/frequency block below reads stats->eff_rate_hz. */
-        if (s_rate_cal[s_ctx.sample_idx]) {
-            stats->eff_rate_hz = s_rate_cal[s_ctx.sample_idx];
+        /* Crystal-true rate (compiled pin or scope.rcal NVS override)
+         * wins ONLY when the live stream keeps up: a fresh stream
+         * measures within a few percent of the pinned true rate; a
+         * fragmented one (host pace < production) reads low, and pinning
+         * there would bias f the other way - keep the LSQ estimate
+         * (its dup/stretch error partially cancels in f=e*r/span). */
+        {
+            const uint32_t pinned = s_rate_cal[s_ctx.sample_idx];
+            if (pinned) {
+                uint32_t dev = stats->eff_rate_hz > pinned
+                    ? stats->eff_rate_hz - pinned
+                    : pinned - stats->eff_rate_hz;
+                if ((uint64_t)dev * 100ULL <= (uint64_t)pinned * 3ULL) {
+                    stats->eff_rate_hz = pinned;
+                } else {
+                    ESP_LOGW(TAG, "rate pin rejected (fragmented?): "
+                             "lsq=%lu pinned=%lu",
+                             (unsigned long)stats->eff_rate_hz,
+                             (unsigned long)pinned);
+                }
+            }
         }
         // Hysteresis cycle counter with sub-sample edge interpolation:
         // frequency = (edges-1) / (t_last - t_first), where edge positions
@@ -665,6 +711,7 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
         }
         stats->edge_count = edges;
     }
+    s_last_stats = *stats;
     return 0;
 }
 
@@ -823,7 +870,7 @@ static void client_event_cb(const usb_host_client_event_msg_t *event, void *arg)
 void hantek_init(void)
 {
     s_ctx.done = xSemaphoreCreateBinary();
-    s_ctx.rd_chunk = 512;
+    s_ctx.rd_chunk = 16384;   // auto-tuned per rate in hantek_cfg_table
     s_ctx.cap_buf = (uint8_t *)heap_caps_malloc(CAPTURE_MAX, MALLOC_CAP_SPIRAM);
     s_read_ts = (int64_t *)heap_caps_malloc(READ_TS_MAX * sizeof(int64_t),
                                             MALLOC_CAP_SPIRAM);
@@ -831,6 +878,9 @@ void hantek_init(void)
                                             MALLOC_CAP_SPIRAM);
     s_ctx.samplerate = k_rates[s_ctx.sample_idx].rate;
     cal_load();
+    for (int i = 0; i < HANTEK_RATE_COUNT; i++) {
+        if (!s_rate_cal[i]) s_rate_cal[i] = k_true_rates[i];
+    }
     s_ctx.mv_per_digit = hantek_mv_per_digit();
     ESP_LOGI(TAG, "capture buffer: %s, cal mV/digit=%.2f",
              s_ctx.cap_buf ? "512K PSRAM ok" : "ALLOC FAILED",
