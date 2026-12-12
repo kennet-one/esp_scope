@@ -17,6 +17,7 @@
 #include "esp_mac.h"
 #include "esp_mesh.h"
 #include "esp_netif.h"
+#include "km_mesh_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -36,7 +37,7 @@
 #include "scope_proto.h"
 #include "scope_security.h"
 
-#define RX_SIZE 512
+#define RX_SIZE 1520   /* eth frames over the mesh: up to MESH_MPS 1472 */
 #define RECOVERY_CHECK_MS 5000U
 #define ACK_FRESH_MS 30000U
 #define RECOVERY_BURST_MS 5000U
@@ -398,6 +399,11 @@ static void mesh_rx_task(void *arg)
 			else vTaskDelay(pdMS_TO_TICKS(50));
 			continue;
 		}
+		/* TCP-over-mesh phase 2: eth frames (netif plane) vs V2/bulk (BIN) */
+		if (data.proto == MESH_PROTO_AP || data.proto == MESH_PROTO_STA) {
+			km_netif_rx(&from, &data);
+			continue;
+		}
 		if (data.size < sizeof(mesh_pkt_hdr_t)) continue;
 
 		const mesh_pkt_hdr_t *header = (const mesh_pkt_hdr_t *)rx_buffer;
@@ -481,6 +487,19 @@ static void on_parent_connected(const mesh_event_connected_t *connected)
 	s_telemetry_synced = false;
 	s_unhealthy_since_ms = tick_ms();
 	mesh_v2_link_parent_connected();
+	/* phase 2: bring up the IP-over-mesh STA netif + DHCP client */
+	if (!km_netif_node_enabled()) {
+		ESP_LOGW(TAG, "netif: disabled by cfg (scope.netif 0)");
+	} else {
+		esp_err_t nerr = km_netif_node_start(s_netif_sta);
+		if (nerr != ESP_OK)
+			ESP_LOGE(TAG, "km_netif_node_start: %s",
+				 esp_err_to_name(nerr));
+	}
+	s_netif_sta = NULL;   /* consumed/destroyed by km_netif_node_start */
+	/* OTA-process visibility: auto-re-subscribe the log relay if it was
+	 * on before the reboot (persisted in NVS) */
+	mesh_v2_link_log_relay_restore();
 	update_topology();
 	update_diagnostics();
 	ESP_LOGI(TAG, "parent connected layer=%d parent=" MACSTR,

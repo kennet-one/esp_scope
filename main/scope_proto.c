@@ -3,11 +3,22 @@
 #include "bulk_tx.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_app_desc.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
 
 #include "hantek_fx2.h"
+#include "km_mesh_netif.h"
 
 static const char *TAG = "scope_proto";
 
@@ -133,11 +144,26 @@ static void fmt_stats(const hantek_stats_t *st, char *out, size_t out_len)
 
 static void cmd_status(char *reply, size_t reply_len)
 {
-	snprintf(reply, reply_len, "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f rd=%u ep=0x%02x",
+	const esp_app_desc_t *app = esp_app_get_description();
+	esp_ota_img_states_t ota_state = ESP_OTA_IMG_VALID;
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	bool ota_known = running &&
+			  esp_ota_get_state_partition(running, &ota_state) ==
+				  ESP_OK;
+	char ip[16] = "none";
+	(void)km_netif_sta_ip4(ip, sizeof(ip));
+	snprintf(reply, reply_len,
+		 "st=%s rate=%lu ch=%u/%u g=%d mvd=%.2f rd=%u ep=0x%02x ver=%s "
+		 "ota=%s ip=%s rr=%d netif=%d",
 		 state_name(), (unsigned long)hantek_current_samplerate(),
 		 (unsigned)hantek_read_channel(), (unsigned)hantek_channels(),
 		 (int)hantek_gain_idx(), hantek_mv_per_digit(),
-		 (unsigned)hantek_rd_chunk(), (unsigned)hantek_bulk_ep());
+		 (unsigned)hantek_rd_chunk(), (unsigned)hantek_bulk_ep(),
+		 app ? app->version : "?",
+		 !ota_known ? "?" :
+			(ota_state == ESP_OTA_IMG_VALID ? "val" : "pend"),
+		 ip, (int)esp_reset_reason(),
+		 km_netif_node_enabled() ? 1 : 0);
 }
 
 /* scope.ch <1|2>: select which channel the stats/waveform inspect. */
@@ -152,6 +178,77 @@ static void cmd_channel(int ch, char *reply, size_t reply_len, esp_err_t *err)
 		snprintf(reply, reply_len, "ch select failed state=%s",
 			 state_name());
 	}
+}
+
+/* ---------------- TCP test worker (phase 2 E2E) ----------------
+ * MUST run in its own task: executing this inline in the V2 command
+ * context (mesh rx task) blocked RX for 10s+ per attempt, starved
+ * the mesh RX window and ended in a PANIC (reset_reason=4, even with
+ * a 1KB blast). The command only validates args and spawns this
+ * worker; the result arrives as a TCPTEST log line via the relay. */
+
+typedef struct {
+	uint32_t ip4;
+	uint16_t port;
+	uint32_t total;
+} tcp_test_arg_t;
+
+static volatile bool s_tcp_test_busy = false;
+
+static void tcp_test_task(void *argp)
+{
+	tcp_test_arg_t a = *(tcp_test_arg_t *)argp;
+	free(argp);
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = a.ip4;
+	sa.sin_port = htons(a.port);
+
+	int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+	bool ok = false;
+	size_t sent = 0;
+	int64_t dt_ms = 0;
+	if (fd >= 0) {
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+		if (rc == 0) {
+			ok = true;
+		} else if (errno == EINPROGRESS) {
+			fd_set wset;
+			FD_ZERO(&wset);
+			FD_SET(fd, &wset);
+			struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+			ok = select(fd + 1, NULL, &wset, NULL, &tv) > 0;
+		}
+		if (ok) {
+			fcntl(fd, F_SETFL, 0);
+			/* heap buffer: never a large stack array here */
+			uint8_t *buf = malloc(4096);
+			if (buf) {
+				for (size_t i = 0; i < 4096; i++)
+					buf[i] = (uint8_t)((i ^ 0xA5) & 0xFF);
+				const int64_t t0 = esp_timer_get_time();
+				while (sent < a.total) {
+					size_t n = a.total - sent;
+					if (n > 4096) n = 4096;
+					int w = send(fd, buf, n, 0);
+					if (w < 0 && errno != EAGAIN) break;
+					if (w > 0) sent += (size_t)w;
+				}
+				dt_ms = (esp_timer_get_time() - t0) / 1000;
+				free(buf);
+			}
+		}
+		close(fd);
+	}
+	ESP_LOGI(TAG, "TCPTEST %s sent=%u of=%u in=%lldms rate=%luB/s",
+		 fd < 0 ? "socket_failed" : (ok ? "ok" : "connect_failed"),
+		 (unsigned)sent, (unsigned)a.total, (long long)dt_ms,
+		 dt_ms ? (unsigned long)(sent * 1000 / dt_ms) : 0UL);
+	s_tcp_test_busy = false;
+	vTaskDelete(NULL);
 }
 
 bool scope_handle_command(const char *text, esp_err_t *err, char *result,
@@ -382,6 +479,60 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply),
 					 "usage: scope.wfp <points 1..%d>", WF_POINTS_MAX);
+		}
+	} else if (strncmp(text, "scope.tcp ", 10) == 0) {
+		/* TCP-over-mesh phase 2 E2E: open a real TCP socket and blast a
+		 * known pattern to a LAN server (child -> root NAPT -> laptop).
+		 * Integrity: byte i = (i ^ 0xA5) & 0xFF; the sink verifies.
+		 * ASYNC: spawns tcp_test_task and replies immediately - the
+		 * result comes back as a TCPTEST log line (see worker above). */
+		char ip[40];
+		int port = 0, kb = 0;
+		if (sscanf(text + 10, "%39s %d %d", ip, &port, &kb) == 3 &&
+		    port > 0 && port < 65536 && kb > 0 && kb <= 4096) {
+			uint32_t ip4 = 0;
+			if (inet_pton(AF_INET, ip, &ip4) != 1) {
+				snprintf(reply, sizeof(reply), "tcp bad ip");
+			} else if (s_tcp_test_busy) {
+				snprintf(reply, sizeof(reply), "tcp busy");
+			} else {
+				tcp_test_arg_t *a = malloc(sizeof(*a));
+				if (!a) {
+					snprintf(reply, sizeof(reply), "tcp no mem");
+				} else {
+					a->ip4 = ip4;
+					a->port = (uint16_t)port;
+					a->total = (uint32_t)kb * 1024;
+					if (xTaskCreate(tcp_test_task, "tcp_test",
+							5120, a, 5,
+						NULL) == pdPASS) {
+						s_tcp_test_busy = true;
+						snprintf(reply, sizeof(reply),
+							 "ok tcp started %s:%d %dKB "
+							 "(result in TCPTEST log)",
+							 ip, port, kb);
+					} else {
+						free(a);
+						snprintf(reply, sizeof(reply),
+							 "tcp task spawn failed");
+					}
+				}
+			}
+		} else {
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.tcp <ip> <port> <kb 1..4096>");
+		}
+	} else if (strncmp(text, "scope.netif ", 12) == 0) {
+		/* NVS gate for the phase-2 STA netif (no-rebuild bisect switch):
+		 * 0 = skip km_netif_node_start on the next boot/rejoin. */
+		int on = -1;
+		if (sscanf(text + 12, "%d", &on) == 1 && (on == 0 || on == 1)) {
+			esp_err_t ne = km_netif_node_set_enabled(on != 0);
+			snprintf(reply, sizeof(reply), "%s netif=%d (applies next boot)",
+				 ne == ESP_OK ? "ok" : "nvs_err", on);
+		} else {
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.netif <0|1>");
 		}
 	} else if (strncmp(text, "scope.wfb ", 10) == 0) {
 		int points = 0;

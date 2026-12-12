@@ -8,6 +8,7 @@
 #include "esp_mesh.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -23,6 +24,16 @@
 static const char *TAG = "mesh_link";
 static keemash_mesh_tx_broker_t *s_tx_broker;
 static volatile bool s_parent_connected;
+
+static void log_relay_persist(bool enable)
+{
+	nvs_handle_t h;
+	if (nvs_open("km_link", NVS_READWRITE, &h) != ESP_OK)
+		return;
+	(void)nvs_set_u8(h, "logrelay", enable ? 1 : 0);
+	(void)nvs_commit(h);
+	nvs_close(h);
+}
 static TaskHandle_t s_reboot_task;
 
 typedef struct {
@@ -182,6 +193,23 @@ void keemash_mesh_node_on_log_ctrl(bool enable)
 	control.h.type = MESH_LOG_TYPE_CTRL;
 	control.enable = enable ? 1 : 0;
 	(void)mesh_log_stream_handle_rx(&control, sizeof(control));
+	/* OTA-process visibility: persist the opt-in so a node that reboots
+	 * (e.g. right after an OTA) re-subscribes by itself — the boot,
+	 * OTA receiver and self-confirm lines then reach the root's buffer
+	 * without a manual /select. */
+	log_relay_persist(enable);
+}
+
+void mesh_v2_link_log_relay_restore(void)
+{
+	nvs_handle_t h;
+	uint8_t v = 0;
+	if (nvs_open("km_link", NVS_READONLY, &h) == ESP_OK) {
+		(void)nvs_get_u8(h, "logrelay", &v);
+		nvs_close(h);
+	}
+	if (v)
+		keemash_mesh_node_on_log_ctrl(true);
 }
 
 uint32_t keemash_mesh_node_v1_ok_age_ms(void)
