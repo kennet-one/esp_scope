@@ -90,7 +90,9 @@ static size_t s_bulk_ep_count;
 static hantek_stats_t s_last_stats;
 
 static hantek_ctx_t s_ctx = {
-    .sample_idx = 5,   // default 1 MS/s (true-table index 5)
+    .sample_idx = 3,   // default 200 kS/s - the precision mode: the
+                      // stream is always fresh on this host and every
+                      // period lands on 200.0 samples of a kHz square
     .gain_idx = 5,     // default 1 V/div (gain 1)
     .channels = 1,     // single probe
     .read_ch = 1,      // stats inspect channel 1 by default
@@ -670,17 +672,21 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
                 }
             }
         }
-        // Hysteresis cycle counter with sub-sample edge interpolation:
-        // frequency = (edges-1) / (t_last - t_first), where edge positions
-        // are linearly interpolated in sample units. This removes both the
-        // capture-window bias and the +-1-cycle quantization, and pairs
-        // with the measured effective rate for precision.
+        // Hysteresis cycle counter with sub-sample edge interpolation.
+        // Frequency estimator = MEDIAN OF PERIODS with a spike filter
+        // (2026-12-12 raw-dump forensics: at faster rates a few glitch
+        // edges - double crossings / missed cycles - bias the classic
+        // (edges-1)/(last-first) span formula by a whole percent; the
+        // median period is immune to sparse outliers and matches the
+        // raw-decode truth at every rate).
         float hyst = (float)(mx - mn) * 0.25f;
         if (hyst < 2.0f) hyst = 2.0f;
         const float hi = stats->mean_raw + hyst;
         const float lo = stats->mean_raw - hyst;
         uint32_t edges = 0;
         double first_edge = 0.0, last_edge = 0.0;
+        static double s_edge_x[1024];
+        uint32_t estore = 0;
         int state = 0;  // 0 unknown, 1 high, -1 low
         float prev = 0.0f;
         for (size_t idx = 0; idx < stats->samples; idx++) {
@@ -694,6 +700,7 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
                               (hi - (double)prev) / ((double)v - (double)prev);
                     if (edges == 0) first_edge = x;
                     last_edge = x;
+                    if (estore < 1024) s_edge_x[estore++] = x;
                     edges++;
                 }
                 state = 1;
@@ -702,12 +709,58 @@ int hantek_capture(uint32_t ms, hantek_stats_t *stats, uint8_t *out,
             }
             prev = v;
         }
-        if (edges >= 2 && last_edge > first_edge) {
+        stats->freq_hz = 0.0f;
+        if (estore >= 4) {
+            /* periods between consecutive stored edges - computed in
+             * place over s_edge_x (no extra buffers: the worker stack
+             * stays untouched) */
+            uint32_t np = estore - 1;
+            for (uint32_t i = 0; i < np; i++)
+                s_edge_x[i] = s_edge_x[i + 1] - s_edge_x[i];
+            /* coarse median from up to 129 subsampled periods */
+            double coarse[129];
+            const uint32_t cstep = np > 129 ? np / 129 + 1 : 1;
+            uint32_t cn = 0;
+            for (uint32_t i = 0; i < np && cn < 129; i += cstep)
+                coarse[cn++] = s_edge_x[i];
+            for (uint32_t i = 1; i < cn; i++) {
+                double key = coarse[i];
+                uint32_t j = i;
+                while (j > 0 && coarse[j - 1] > key) {
+                    coarse[j] = coarse[j - 1];
+                    j--;
+                }
+                coarse[j] = key;
+            }
+            const double m0 = coarse[cn / 2];
+            /* spike filter in place: keep periods in [0.5, 2] x m0 */
+            uint32_t kn = 0;
+            for (uint32_t i = 0; i < np; i++) {
+                const double v = s_edge_x[i];
+                if (v >= 0.5 * m0 && v <= 2.0 * m0)
+                    s_edge_x[kn++] = v;
+            }
+            if (kn >= 3) {
+                for (uint32_t i = 1; i < kn; i++) {
+                    double key = s_edge_x[i];
+                    uint32_t j = i;
+                    while (j > 0 && s_edge_x[j - 1] > key) {
+                        s_edge_x[j] = s_edge_x[j - 1];
+                        j--;
+                    }
+                    s_edge_x[j] = key;
+                }
+                const double med = s_edge_x[kn / 2];
+                if (med > 0.5)
+                    stats->freq_hz = (float)((double)stats->eff_rate_hz / med);
+            }
+        }
+        if (stats->freq_hz == 0.0f && edges >= 2 && last_edge > first_edge) {
+            /* degenerate (too few stored edges / very glitchy window):
+             * classic span estimate as the fallback */
             stats->freq_hz = (float)((double)(edges - 1) *
                                      (double)stats->eff_rate_hz /
                                      (last_edge - first_edge));
-        } else {
-            stats->freq_hz = 0.0f;
         }
         stats->edge_count = edges;
     }
