@@ -253,6 +253,85 @@ static void tcp_test_task(void *argp)
 	vTaskDelete(NULL);
 }
 
+/* ---------------- TCP echo server (scope.echo, portmap vehicle) ----
+ * The landlord's router blocks client-to-client relaying, so the
+ * LAN-facing architecture is: laptop -> root:port (ip_portmap_add)
+ * -> 10.0.0.2:<port> (KMIP tunnel) -> this listener. Echo proves the
+ * full loop before real stream payloads ride it. */
+static volatile bool s_echo_run = false;
+static int s_echo_port = 0;
+
+static void echo_server_task(void *argp)
+{
+	(void)argp;
+	int lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+	if (lfd < 0) {
+		ESP_LOGE(TAG, "ECHO socket_failed");
+		s_echo_run = false;
+		vTaskDelete(NULL);
+		return;
+	}
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons((uint16_t)s_echo_port);
+	if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+	    listen(lfd, 1) != 0) {
+		ESP_LOGE(TAG, "ECHO bind/listen port=%d errno=%d",
+		         s_echo_port, (int)errno);
+		close(lfd);
+		s_echo_run = false;
+		vTaskDelete(NULL);
+		return;
+	}
+	fcntl(lfd, F_SETFL, O_NONBLOCK); /* poll loop so echo-off works */
+	ESP_LOGI(TAG, "ECHO listening on %d", s_echo_port);
+	uint8_t *buf = malloc(4096);
+	if (!buf) {
+		close(lfd);
+		s_echo_run = false;
+		vTaskDelete(NULL);
+		return;
+	}
+	size_t grand = 0;
+	while (s_echo_run) {
+		struct sockaddr_in ca;
+		socklen_t cl = sizeof(ca);
+		int fd = accept(lfd, (struct sockaddr *)&ca, &cl);
+		if (fd < 0) {
+			vTaskDelay(pdMS_TO_TICKS(100));
+			continue;
+		}
+		ESP_LOGI(TAG, "ECHO conn from %s", inet_ntoa(ca.sin_addr));
+		fcntl(fd, F_SETFL, 0);
+		size_t total = 0;
+		for (;;) {
+			int n = recv(fd, buf, 4096, 0);
+			if (n <= 0)
+				break;
+			int off = 0;
+			int dead = 0;
+			while (off < n) {
+				int w = send(fd, buf + off, (size_t)(n - off), 0);
+				if (w <= 0) { dead = 1; break; }
+				off += w;
+			}
+			if (dead)
+				break;
+			total += (size_t)n;
+		}
+		close(fd);
+		grand += total;
+		ESP_LOGI(TAG, "ECHO conn closed rx=%u (total=%u)",
+		         (unsigned)total, (unsigned)grand);
+	}
+	free(buf);
+	close(lfd);
+	ESP_LOGI(TAG, "ECHO off (total=%u)", (unsigned)grand);
+	vTaskDelete(NULL);
+}
+
 /* Accept/pre-check path (result == NULL): match the command WITHOUT
  * side effects and WITHOUT logging. The V2 layer calls this once for
  * "does this node know the command" and then again with a result
@@ -280,6 +359,7 @@ static bool scope_command_known(const char *text)
 	if (strncmp(text, "scope.tcp ", 10) == 0) return true;
 	if (strncmp(text, "scope.netif ", 12) == 0) return true;
 	if (strncmp(text, "scope.ping ", 11) == 0) return true;
+	if (strncmp(text, "scope.echo ", 11) == 0) return true;
 	if (strncmp(text, "scope.wfb ", 10) == 0) return true;
 	if (strncmp(text, "scope.raw ", 10) == 0) return true;
 	if (strncmp(text, "scope.wf ", 8) == 0) return true;
@@ -684,6 +764,34 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 		} else {
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.ping <ip> [count 1..20]");
+		}
+	} else if (strncmp(text, "scope.echo ", 11) == 0) {
+		/* TCP echo listener (portmap vehicle, see echo_server_task) */
+		int port = 0;
+		if (sscanf(text + 11, "%d", &port) == 1 && port >= 0 &&
+		    port <= 65535) {
+			if (port == 0) {
+				s_echo_run = false;
+				snprintf(reply, sizeof(reply), "ok echo off");
+			} else if (s_echo_run) {
+				snprintf(reply, sizeof(reply),
+					 "err echo busy on %d", s_echo_port);
+			} else {
+				s_echo_port = port;
+				s_echo_run = true;
+				if (xTaskCreate(echo_server_task, "scope_echo",
+						4096, NULL, 5, NULL) != pdPASS) {
+					s_echo_run = false;
+					snprintf(reply, sizeof(reply),
+						 "err echo task");
+				} else {
+					snprintf(reply, sizeof(reply),
+						 "ok echo on %d", port);
+				}
+			}
+		} else {
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.echo <port|0=off>");
 		}
 	} else if (strncmp(text, "scope.netif ", 12) == 0) {
 		/* NVS gate for the phase-2 STA netif (no-rebuild bisect switch):

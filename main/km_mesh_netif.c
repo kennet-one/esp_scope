@@ -31,7 +31,10 @@
 #include "lwip/lwip_napt.h"
 #endif
 
-#define KM_NETIF_MTU      1458   /* MESH_MPS 1472 - 14B eth header */
+/* Full-size frames died at tunnel_send (2026-12-13): eth 14B + MTU
+ * 1458 = 1472B frame + 2B magic = 1474 > esp_mesh_send cap 1472.
+ * MTU 1454 -> eth 1468 + 2 = 1470 = exact fit. */
+#define KM_NETIF_MTU      1454
 #define KM_RTBL_ENTRIES   50     /* CONFIG_MESH_ROUTE_TABLE_SIZE */
 
 static const char *TAG = "km_netif";
