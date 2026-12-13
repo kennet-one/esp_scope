@@ -153,12 +153,21 @@ static esp_err_t root_ap_transmit_wrap(void *h, void *buffer, size_t len,
 }
 
 /* child STA -> root -> LAN: tunneled to the root (V2 identity MAC);
- * never MESH_DATA_TODS / MESH_PROTO_AP on the wire (see tunnel_send) */
+ * never MESH_DATA_TODS / MESH_PROTO_AP on the wire (see tunnel_send).
+ * TX pacing: 1ms on every s_tx_pace_every-th frame. Runtime-tunable via
+ * km_netif_set_tx_pacing() (scope.pace command): 0 disables pacing,
+ * 2 = the conservative default (rc.16/libmesh lesson). */
+static uint32_t s_tx_pace_every = 2;
+void km_netif_set_tx_pacing(uint32_t every_nth)
+{
+    s_tx_pace_every = every_nth > 8 ? 8 : every_nth;
+}
+
 static esp_err_t node_sta_transmit(void *h, void *buffer, size_t len)
 {
     (void)h;
     static uint32_t s_tx_frames = 0;
-    if ((s_tx_frames++ & 0x1) == 0)
+    if (s_tx_pace_every && (s_tx_frames++ % s_tx_pace_every) == 0)
         vTaskDelay(1);
     return tunnel_send(NULL, buffer, len);
 }

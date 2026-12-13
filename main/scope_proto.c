@@ -360,6 +360,7 @@ static bool scope_command_known(const char *text)
 	if (strncmp(text, "scope.netif ", 12) == 0) return true;
 	if (strncmp(text, "scope.ping ", 11) == 0) return true;
 	if (strncmp(text, "scope.echo ", 11) == 0) return true;
+	if (strncmp(text, "scope.pace ", 11) == 0) return true;
 	if (strncmp(text, "scope.wfb ", 10) == 0) return true;
 	if (strncmp(text, "scope.raw ", 10) == 0) return true;
 	if (strncmp(text, "scope.wf ", 8) == 0) return true;
@@ -792,6 +793,17 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 		} else {
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.echo <port|0=off>");
+		}
+	} else if (strncmp(text, "scope.pace ", 11) == 0) {
+		/* Tunnel TX pacing A/B knob (see km_netif_set_tx_pacing) */
+		int n = -1;
+		if (sscanf(text + 11, "%d", &n) == 1 && n >= 0 && n <= 8) {
+			km_netif_set_tx_pacing((uint32_t)n);
+			snprintf(reply, sizeof(reply), "ok pace every=%d%s",
+				 n, n == 0 ? " (off)" : "");
+		} else {
+			snprintf(reply, sizeof(reply),
+				 "usage: scope.pace <0-8>");
 		}
 	} else if (strncmp(text, "scope.netif ", 12) == 0) {
 		/* NVS gate for the phase-2 STA netif (no-rebuild bisect switch):

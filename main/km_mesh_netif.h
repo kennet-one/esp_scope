@@ -52,6 +52,10 @@ void km_netif_node_set_root(const uint8_t mac[6]);
 bool km_netif_node_enabled(void);
 esp_err_t km_netif_node_set_enabled(bool enable);
 
+/* Tunnel TX pacing: delay 1ms on every n-th frame (0 = no pacing,
+ * 2 = conservative default). Runtime A/B knob for throughput work. */
+void km_netif_set_tx_pacing(uint32_t every_nth);
+
 #ifdef __cplusplus
 }
 #endif
