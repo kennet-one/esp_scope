@@ -35,6 +35,7 @@
 #include "mesh_v2_link.h"
 #include "hantek_fx2.h"
 #include "scope_proto.h"
+#include "scope_flight.h"
 #include "scope_security.h"
 
 #define RX_SIZE 1520   /* eth frames over the mesh: up to MESH_MPS 1472 */
@@ -794,6 +795,13 @@ static void network_supervisor_task(void *argument)
 		 s_application_healthy ? 1U : 0U,
 		 ESP_SCOPE_RELAY_ELIGIBLE ? 1U : 0U,
 		 esp_mesh_is_ps_enabled() ? 1U : 0U);
+	/* Flight recorder autostart HERE, not in application_init: the
+	 * "km_link" NVS namespace only exists after the NETWORK_STAGE_NVS
+	 * step above (2026-12-22: autostart silently read 0 at boot and
+	 * every boot came up "flight off" while the status command - with
+	 * NVS up - kept reporting autostart_port=8100). The netif comes
+	 * later (parent connect); the server task retries until then. */
+	scope_flight_init();
 	s_network_supervisor_task = NULL;
 	vTaskDelete(NULL);
 }

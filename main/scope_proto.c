@@ -19,6 +19,7 @@
 
 #include "hantek_fx2.h"
 #include "km_mesh_netif.h"
+#include "scope_flight.h"
 
 static const char *TAG = "scope_proto";
 
@@ -356,6 +357,7 @@ static bool scope_command_known(const char *text)
 	if (strncmp(text, "scope.sr ", 9) == 0) return true;
 	if (strncmp(text, "scope.rcal ", 11) == 0) return true;
 	if (strncmp(text, "scope.wfp ", 10) == 0) return true;
+	if (strncmp(text, "scope.flight", 12) == 0) return true;
 	if (strncmp(text, "scope.tcp ", 10) == 0) return true;
 	if (strncmp(text, "scope.netif ", 12) == 0) return true;
 	if (strncmp(text, "scope.ping ", 11) == 0) return true;
@@ -474,6 +476,13 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 	} else if (strcmp(text, "scope.scan") == 0) {
 		cmd_status(reply, sizeof(reply));
 	} else if (strncmp(text, "scope.cfg ", 10) == 0) {
+		if (scope_flight_active()) {
+			/* geometry owner is the flight recorder while it
+			 * runs (single-slot hantek handshake) */
+			*err = ESP_ERR_INVALID_STATE;
+			snprintf(reply, sizeof(reply),
+				 "err cfg busy: flight on (scope.flight 0)");
+		} else {
 		int sample_idx = -1, gain_idx = -1, channels = -1;
 		if (sscanf(text + 10, "%d %d %d", &sample_idx, &gain_idx,
 			   &channels) == 3) {
@@ -485,14 +494,23 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 					 (unsigned long)hantek_current_samplerate());
 			} else {
 				*err = ESP_ERR_INVALID_STATE;
-				snprintf(reply, sizeof(reply), "cfg rc=%d state=%s",
+				snprintf(reply, sizeof(reply),
+					 "cfg rc=%d state=%s",
 					 rc, state_name());
 			}
 		} else {
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply), "usage: scope.cfg <sIdx> <gIdx> <ch>");
 		}
+		}
 	} else if (strncmp(text, "scope.cap ", 10) == 0) {
+		if (scope_flight_active()) {
+			/* hantek_capture is single-slot; the flight task
+			 * owns it while streaming (see scope_flight.c) */
+			*err = ESP_ERR_INVALID_STATE;
+			snprintf(reply, sizeof(reply),
+				 "err cap busy: flight on (scope.flight 0)");
+		} else {
 		int ms = 0;
 		if (sscanf(text + 10, "%d", &ms) == 1 && ms > 0 && ms <= CAP_MS_MAX) {
 			hantek_stats_t stats;
@@ -509,6 +527,7 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_ARG;
 			snprintf(reply, sizeof(reply), "usage: scope.cap <ms 1..%d>",
 				 CAP_MS_MAX);
+		}
 		}
 	} else if (strncmp(text, "scope.ch ", 9) == 0) {
 		int ch = 0;
@@ -587,6 +606,13 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 				 "usage: scope.rd <512..16384, multiple of 512>");
 		}
 	} else if (strncmp(text, "scope.dup ", 10) == 0) {
+		if (scope_flight_active()) {
+			/* dup does its own capture - single-slot owner is
+			 * the flight task while it runs */
+			*err = ESP_ERR_INVALID_STATE;
+			snprintf(reply, sizeof(reply),
+				 "err dup busy: flight on (scope.flight 0)");
+		} else {
 		int ms = 500;
 		if (sscanf(text + 10, "%d", &ms) != 1 || ms < 50 || ms > 10000) ms = 500;
 		hantek_stats_t st;
@@ -604,6 +630,7 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 			*err = ESP_ERR_INVALID_STATE;
 			snprintf(reply, sizeof(reply), "dup rc=%d state=%s", rc,
 				 state_name());
+		}
 		}
 	} else if (strncmp(text, "scope.ep ", 9) == 0) {
 		unsigned ep = 0;
@@ -816,6 +843,56 @@ bool scope_handle_command(const char *text, esp_err_t *err, char *result,
 		} else {
 			snprintf(reply, sizeof(reply),
 				 "usage: scope.netif <0|1>");
+		}
+	} else if (strncmp(text, "scope.flight", 12) == 0) {
+		/* Flight recorder: continuous min/max stream over TCP
+		 * (KMFL1 protocol, see scope_flight.c). Bare = status,
+		 * <port> = on (persisted), 0 = off. */
+		if (text[12] == '\0') {
+			scope_flight_status(reply, sizeof(reply));
+		} else if (text[12] == ' ') {
+			int port = -1;
+			if (sscanf(text + 13, "%d", &port) == 1 &&
+			    port >= 0 && port <= 65535) {
+				if (port == 0) {
+					if (scope_flight_stop(true) == ESP_OK) {
+						snprintf(reply, sizeof(reply),
+							 "ok flight off (autostart cleared)");
+					} else {
+						*err = ESP_ERR_INVALID_STATE;
+						snprintf(reply, sizeof(reply),
+							 "err flight already off");
+					}
+				} else if (scope_flight_active()) {
+					*err = ESP_ERR_INVALID_STATE;
+					snprintf(reply, sizeof(reply),
+						 "err flight busy on %u (scope.flight 0 first)",
+						 (unsigned)port);
+				} else {
+					esp_err_t fe = scope_flight_start(
+						(uint16_t)port, true);
+					if (fe == ESP_OK) {
+						snprintf(reply, sizeof(reply),
+							 "ok flight on port=%d autostart=1",
+							 port);
+					} else if (fe == ESP_ERR_INVALID_STATE) {
+						*err = ESP_ERR_INVALID_STATE;
+						snprintf(reply, sizeof(reply),
+							 "err flight stopping, retry in 2s");
+					} else {
+						*err = fe;
+						snprintf(reply, sizeof(reply),
+							 "flight start rc=%d (nvs?)",
+							 (int)fe);
+					}
+				}
+			} else {
+				*err = ESP_ERR_INVALID_ARG;
+				snprintf(reply, sizeof(reply),
+					 "usage: scope.flight [<port|0=off>]");
+			}
+		} else {
+			handled = false;
 		}
 	} else if (strncmp(text, "scope.wfb ", 10) == 0) {
 		int points = 0;
